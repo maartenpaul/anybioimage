@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from ..chunk_source import as_tczyx
 from ..utils import (
     CHANNEL_COLORS,
     array_to_base64,
@@ -390,34 +391,7 @@ class ImageLoadingMixin:
             self._zarr_source = {}
             if hasattr(self, "_detach_bridge"):
                 self._detach_bridge()
-        if not isinstance(data, np.ndarray):
-            data = np.asarray(data)
-
-        if data.ndim == 2:
-            arr = data[np.newaxis, np.newaxis, np.newaxis]   # (1,1,1,Y,X)
-        elif data.ndim == 3:
-            if data.shape[-1] <= 4:
-                # Likely HWC (e.g. RGB from PIL/OpenCV) — move channel axis to front
-                arr = np.moveaxis(data, -1, 0)[np.newaxis, :, np.newaxis]  # (1,C,1,Y,X)
-            else:
-                # Treat as CYX
-                arr = data[np.newaxis, :, np.newaxis]         # (1,C,1,Y,X)
-        elif data.ndim == 4:
-            arr = data[np.newaxis]                            # assume CZYX → (1,C,Z,Y,X)
-        elif data.ndim == 5:
-            arr = data                                        # assume TCZYX
-        elif data.ndim > 5:
-            # Drop leading singleton-ish axes until it is TCZYX-shaped.
-            while data.ndim > 5:
-                data = data[0]
-            return self._set_numpy_image(data)
-        else:
-            # 0-d/1-d: not an image. Recursing here used to loop forever — a
-            # stray path string becomes a 0-d array and matched no branch.
-            raise ValueError(
-                f"Cannot display {data.ndim}-dimensional data of dtype {data.dtype!r}; "
-                "set_image() takes a 2-5D array, a BioImage, or an OME-Zarr path/URL"
-            )
+        arr = as_tczyx(data)
 
         if not arr.flags["C_CONTIGUOUS"]:
             arr = np.ascontiguousarray(arr)
