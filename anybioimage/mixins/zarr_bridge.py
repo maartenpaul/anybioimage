@@ -1,11 +1,20 @@
 """Kernel-side chunk bridge: serves per-level tiles of an ``NgffImage`` to Viv.
 
 Protocol (anywidget custom messages):
-  JS → Py  {"kind": "chunk", "requestId": int, "level": int, "t": int, "c": int, "z": int,
-            "tx": int, "ty": int, "tileSize": int}
-  Py → JS  {"kind": "chunk", "requestId": int, "ok": true, "w": int, "h": int, "dtype": str}
+  JS → Py  {"kind": "chunks", "client": str, "seq": int, "priority": 0 | 1, "tiles": [TILE, ...]}
+           TILE = {"requestId": int, "level": int, "t": int, "c": int, "z": int,
+                   "tx": int, "ty": int, "tileSize": int}
+           ``seq`` counts the client's T/Z steps; ``priority`` 0 = visible, 1 = prefetch.
+        or {"kind": "chunk", **TILE}   (single tile, never stale)
+  Py → JS  one reply per tile:
+           {"kind": "chunk", "requestId": int, "ok": true, "w": int, "h": int, "dtype": str}
            + buffers=[raw native-endian C-order bytes (little-endian on all supported platforms), h*w elements]
         or {"kind": "chunk", "requestId": int, "ok": false, "error": str}
+        or {"kind": "chunk", "requestId": int, "ok": false, "stale": true}
+
+Scheduling: visible tiles run before prefetch, newest batch first. A queued
+tile whose client has since moved to a later step is answered ``stale``
+without reading, so a fast scrub only pays for the plane it ends on.
 
 Performance rule: zarr decodes whole chunks, so a tile read costs the same as
 reading every T/C/Z plane inside that chunk. ``read_tile_block`` therefore
@@ -78,15 +87,18 @@ class _BridgeWorkers:
     def __init__(self, n_workers: int = BRIDGE_WORKERS, thread_factory=make_bridge_thread):
         self._n = int(n_workers)
         self._factory = thread_factory
-        self._queue: queue.Queue = queue.Queue()
+        # (order, arrival, fn): lowest order first, FIFO within one order.
+        self._queue: queue.PriorityQueue = queue.PriorityQueue()
+        self._arrival = itertools.count()
         self._threads: list[threading.Thread] = []
         self._lock = threading.Lock()
         self._closed = False
 
-    def submit(self, fn) -> None:
+    def submit(self, fn, order: tuple = ()) -> None:
+        """Queue ``fn``; jobs with the lowest ``order`` run first."""
         if self._closed:
             return
-        self._queue.put(fn)
+        self._queue.put((tuple(order), next(self._arrival), fn))
         self._ensure_workers()
 
     def _ensure_workers(self) -> None:
@@ -107,11 +119,12 @@ class _BridgeWorkers:
     def _run(self) -> None:
         me = threading.current_thread()
         while True:
-            job = self._queue.get()
+            item = self._queue.get()
+            job = item[2]
             if job is None:
                 return
             if getattr(me, "should_exit", False):
-                self._queue.put(job)  # a replacement worker will pick it up
+                self._queue.put(item)  # a replacement worker will pick it up
                 return
             try:
                 job()
@@ -123,7 +136,8 @@ class _BridgeWorkers:
             self._closed = True
             n = len(self._threads)
         for _ in range(max(n, 1)):
-            self._queue.put(None)
+            # Sorts after every real job, so queued work still drains first.
+            self._queue.put(((float("inf"),), next(self._arrival), None))
 
     @property
     def threads(self) -> list[threading.Thread]:
@@ -283,6 +297,10 @@ class ZarrBridgeMixin:
         # a worker still reading the previous image can never publish its tiles
         # into the new image's cache.
         self._bridge_gen = 0
+        # Latest step sequence seen per browser client, and a batch counter
+        # that orders the queue newest-first.
+        self._bridge_client_seq: dict[str, int] = {}
+        self._bridge_batch = itertools.count()
         self._bridge_cache = BridgeCache(int(getattr(self, "bridge_cache_bytes", DEFAULT_CACHE_BYTES)))
         self._bridge_workers = _BridgeWorkers()
         self._bridge_send_lock = threading.Lock()
@@ -359,6 +377,7 @@ class ZarrBridgeMixin:
             self._bridge_gen += 1
             self._bridge_image = img
             self._bridge_bioimage = None    # set again by the bioio path after attaching
+            self._bridge_client_seq.clear()
             self._bridge_dtype = dtype
             self._bridge_cache.clear()
             stale = list(self._bridge_inflight.values())
@@ -375,33 +394,72 @@ class ZarrBridgeMixin:
     # ---- message handling ------------------------------------------------
 
     def _on_bridge_msg(self, widget, content, buffers) -> None:
-        if not isinstance(content, dict) or content.get("kind") != "chunk":
+        if not isinstance(content, dict):
             return
-        if self._bridge_image is None:
-            with self._bridge_send_lock:
-                self.send({"kind": "chunk", "requestId": content.get("requestId"),
-                           "ok": False, "error": "no bridged image attached"})
+        kind = content.get("kind")
+        if kind == "chunk":
+            tiles, client, seq, priority = [content], None, 0, 0
+        elif kind == "chunks":
+            tiles = [t for t in content.get("tiles") or [] if isinstance(t, dict)]
+            client = str(content.get("client", ""))
+            seq = int(content.get("seq", 0))
+            priority = int(content.get("priority", 0))
+        else:
             return
-        self._bridge_workers.submit(functools.partial(self._serve_chunk, content))
+        with self._bridge_inflight_lock:
+            img, gen, dtype = self._bridge_image, self._bridge_gen, self._bridge_dtype
+            if client is not None and seq > self._bridge_client_seq.get(client, 0):
+                self._bridge_client_seq[client] = seq
+        order = (priority, -next(self._bridge_batch))
+        for req in tiles:
+            rid = req.get("requestId")
+            if img is None:
+                self._send_chunk_error(rid, "no bridged image attached")
+                continue
+            # Tiles already in the cache cost nothing: answer them right here.
+            try:
+                hit = self._bridge_cache.get((gen,) + self._tile_key(req))
+            except (KeyError, TypeError, ValueError):
+                hit = None
+            if hit is not None:
+                self._send_chunk(rid, hit, dtype)
+                continue
+            self._bridge_workers.submit(
+                functools.partial(self._serve_chunk, req, client, seq), order=order)
 
-    def _serve_chunk(self, req: dict) -> None:
+    @staticmethod
+    def _tile_key(req: dict) -> tuple:
+        return (int(req.get("level", 0)), int(req.get("t", 0)), int(req.get("c", 0)),
+                int(req.get("z", 0)), int(req["ty"]), int(req["tx"]))
+
+    def _send_chunk(self, rid, tile: TileValue, dtype: np.dtype) -> None:
+        w, h, data = tile
+        with self._bridge_send_lock:
+            self.send({"kind": "chunk", "requestId": rid, "ok": True, "w": w, "h": h,
+                       "dtype": dtype.name}, buffers=[data])
+
+    def _send_chunk_error(self, rid, error: str) -> None:
+        with self._bridge_send_lock:
+            self.send({"kind": "chunk", "requestId": rid, "ok": False, "error": error})
+
+    def _serve_chunk(self, req: dict, client: str | None = None, seq: int = 0) -> None:
         rid = req.get("requestId")
         try:
             with self._bridge_inflight_lock:
                 img, gen, dtype = self._bridge_image, self._bridge_gen, self._bridge_dtype
+                stale = client is not None and seq < self._bridge_client_seq.get(client, 0)
             if img is None:
                 raise RuntimeError("no bridged image attached")
-            key = (int(req.get("level", 0)), int(req.get("t", 0)), int(req.get("c", 0)),
-                   int(req.get("z", 0)), int(req["ty"]), int(req["tx"]))
-            w, h, data = self._bridge_tile(img, gen, key, int(req.get("tileSize", 512)), dtype)
-            reply = {"kind": "chunk", "requestId": rid, "ok": True, "w": w, "h": h,
-                     "dtype": dtype.name}
-            with self._bridge_send_lock:
-                self.send(reply, buffers=[data])
+            key = self._tile_key(req)
+            if stale and self._bridge_cache.get((gen,) + key) is None:
+                with self._bridge_send_lock:
+                    self.send({"kind": "chunk", "requestId": rid, "ok": False, "stale": True})
+                return
+            tile = self._bridge_tile(img, gen, key, int(req.get("tileSize", 512)), dtype)
+            self._send_chunk(rid, tile, dtype)
         except Exception as e:
             logger.debug("chunk request %r failed: %s", req, e)
-            with self._bridge_send_lock:
-                self.send({"kind": "chunk", "requestId": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+            self._send_chunk_error(rid, f"{type(e).__name__}: {e}")
 
     def _bridge_tile(self, img: ngff.NgffImage, gen: int, key: tuple, tile_size: int,
                      dtype: np.dtype) -> TileValue:
