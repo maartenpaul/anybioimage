@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 # If the full image array fits within this threshold, load it all into RAM eagerly.
 _EAGER_LOAD_BYTES = 2 * 1024 ** 3  # 2 GB
+_STATS_MAX_SIDE = 2048  # histogram / auto-contrast on the viv path read a level this size at most
 
 
 def _private_bioimage(img):
@@ -698,6 +699,11 @@ class ImageLoadingMixin:
             )
         return self._pyramid[level]
 
+    def _has_pixels(self) -> bool:
+        """True when the kernel can read planes of the current image."""
+        return (self._full_array is not None or self._bioimage is not None
+                or getattr(self, "_bridge_image", None) is not None)
+
     def _get_slice_cached(self, t: int, c: int, z: int) -> np.ndarray:
         """Get slice data from cache or load from disk.
 
@@ -709,6 +715,9 @@ class ImageLoadingMixin:
         Returns:
             2D numpy array of slice data
         """
+        if getattr(self, "_bridge_image", None) is not None:
+            # Viv path: statistics only, so a level of at most 2048 px is enough.
+            return self._bridge_plane(t, c, z, max_side=_STATS_MAX_SIDE)
         if self._full_array is not None:
             pyramid = getattr(self, "_pyramid", None)
             pyramid_has_native = getattr(self, "_pyramid_has_native", False)
@@ -1354,7 +1363,7 @@ class ImageLoadingMixin:
         """Return normalized {min, max} for ch_idx using p2/p98 of the given slice."""
         t = t if t is not None else self.current_t
         z = z if z is not None else self.current_z
-        if self._full_array is not None or self._bioimage is not None:
+        if self._has_pixels():
             ch_data = self._get_slice_cached(t, ch_idx, z)
         else:
             return {"min": 0.0, "max": 1.0}
@@ -1406,7 +1415,7 @@ class ImageLoadingMixin:
         timestamp = request.get("timestamp")
 
         def compute_histogram(ch_idx):
-            if self._full_array is not None or self._bioimage is not None:
+            if self._has_pixels():
                 ch_data = self._get_slice_cached(t, ch_idx, z)
             else:
                 return [0] * 256
