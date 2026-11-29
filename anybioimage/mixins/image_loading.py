@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from ..chunk_source import as_tczyx
+from ..chunk_source import ArraySource, as_tczyx
 from ..utils import (
     CHANNEL_COLORS,
     array_to_base64,
@@ -289,13 +289,25 @@ class ImageLoadingMixin:
                     f"Could not open {data} on the viv backend: {viv_error}"
                 ) from e
             return
+        is_bioimage = hasattr(data, "dims") and hasattr(data, "dask_data")
+        if backend == "viv" and not is_bioimage:
+            self._attach_source(ArraySource(as_tczyx(data)))
+            return
         if backend == "viv":
-            logger.info("Non-zarr input on viv backend; rendering via Canvas2D pipeline.")
-        # --- existing main dispatch, unchanged ---
-        if hasattr(data, "dims") and hasattr(data, "dask_data"):
+            logger.info("BioImage input on viv backend; rendering via Canvas2D pipeline.")
+        if is_bioimage:
             self._set_bioimage(data)
         else:
             self._set_numpy_image(data)
+
+    def _attach_source(self, src) -> None:
+        """Serve an array-backed chunk source through the bridge (viv backend)."""
+        with self.hold_trait_notifications():
+            self.resolution_levels = []
+            self.current_resolution = 0
+            self._level_shape = []
+            self.scenes = []
+        self._attach_bridge(src)
 
     def _set_zarr_path(self, data, storage_options: dict | None, backend: str) -> None:
         """Kernel-openable zarr (local / fsspec / Group): chunk bridge on viv,

@@ -345,10 +345,13 @@ def test_attach_during_flight_never_serves_stale_pixels(viv, v04_store):
     assert all(k[0] == viv._bridge_gen for k in viv._bridge_cache._d)
 
 
-def test_detach_on_numpy_load_clears_bridge(viv, v04_store):
+def test_numpy_load_replaces_bridged_zarr(viv, v04_store):
     viv._attach_bridge(ngff.open_image(v04_store))
+    old = viv._bridge_image
     viv.set_image(np.zeros((16, 16), dtype=np.uint8))
-    assert viv._zarr_source == {} and viv._bridge_image is None and len(viv._bridge_cache) == 0
+    assert viv._zarr_source["mode"] == "bridge" and viv._zarr_source["dtype"] == "uint8"
+    assert viv._bridge_image is not old and len(viv._bridge_cache) == 0
+    assert (viv.height, viv.width, viv.dim_c) == (16, 16, 1)
 
 
 def test_bridge_cache_bytes_traitlet_resizes(viv):
