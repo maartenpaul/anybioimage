@@ -85,3 +85,53 @@ class ArraySource(_SourceBase):
         self.omero_channels: list = []
         self.channel_names = [str(n) for n in channel_names]
         self.levels = [_ArrayLevel(arr, 2 ** n) for n in range(_n_levels(*arr.shape[3:]))]
+
+
+_SAMPLE_MAX_PIXELS = 4 * 1024 * 1024
+_PERCENTILE_MAX_VALUES = 1_000_000
+
+
+def sample_channel_ranges(src, max_pixels: int = _SAMPLE_MAX_PIXELS) -> list[tuple[float, float, float, float]]:
+    """Per-channel ``(abs_min, abs_max, lo, hi)`` from a small sample of ``src``.
+
+    The sample is the lowest pyramid level at t = first, middle, last and
+    z = middle. ``abs_*`` is its min/max; ``lo``/``hi`` are its 0.5 / 99.5
+    percentiles, the opening display window. Sampling several timepoints keeps
+    a timelapse that brightens or dims from opening clipped. Returns ``[]``
+    (caller keeps the dtype range) when the lowest level is over ``max_pixels``.
+    """
+    arr = src.levels[-1]
+    axes = list(src.axes)
+    shape = tuple(int(s) for s in arr.shape)
+    if shape[axes.index("y")] * shape[axes.index("x")] > max_pixels:
+        return []
+    n_t = shape[axes.index("t")] if "t" in axes else 1
+    n_c = shape[axes.index("c")] if "c" in axes else 1
+    kept = [ax for ax in axes if ax in ("c", "y", "x")]
+    planes = []
+    for t in sorted({0, n_t // 2, n_t - 1}):
+        idx = []
+        for i, ax in enumerate(axes):
+            if ax in ("c", "y", "x"):
+                idx.append(slice(None))
+            elif ax == "z":
+                idx.append(shape[i] // 2)
+            elif ax == "t":
+                idx.append(t)
+            else:
+                idx.append(0)
+        data = np.asarray(arr[tuple(idx)])
+        data = np.moveaxis(data, kept.index("c"), 0) if "c" in kept else data[None]
+        planes.append(data)
+    out = []
+    for c in range(n_c):
+        vals = np.concatenate([p[c].ravel() for p in planes])
+        if vals.dtype.kind == "f":
+            vals = vals[np.isfinite(vals)]
+        if vals.size == 0:
+            out.append((0.0, 0.0, 0.0, 0.0))
+            continue
+        step = max(1, vals.size // _PERCENTILE_MAX_VALUES)
+        lo, hi = np.percentile(vals[::step], (0.5, 99.5))
+        out.append((float(vals.min()), float(vals.max()), float(lo), float(hi)))
+    return out

@@ -24,6 +24,7 @@ from collections import OrderedDict
 import numpy as np
 
 from .. import ngff
+from ..chunk_source import sample_channel_ranges
 from .image_loading import _channel_settings_from_omero
 
 logger = logging.getLogger(__name__)
@@ -251,41 +252,6 @@ def read_tile_block(img: ngff.NgffImage, level: int, t: int, c: int, z: int,
     return out
 
 
-_RANGE_SAMPLE_MAX_PIXELS = 4 * 1024 * 1024
-
-
-def _default_channel_ranges(img: ngff.NgffImage, dim_c: int) -> list[tuple[float, float]]:
-    """Per-channel (min, max) from the lowest pyramid level at t=0, z=middle.
-
-    Only used when the store has no ``omero`` block. Returns [] (caller keeps
-    the dtype range) when the lowest level is still bigger than 4 MP.
-    """
-    arr = img.levels[-1]
-    axes = img.axes
-    shape = tuple(int(s) for s in arr.shape)
-    if shape[axes.index("y")] * shape[axes.index("x")] > _RANGE_SAMPLE_MAX_PIXELS:
-        return []
-    idx: list = []
-    for i, ax in enumerate(axes):
-        if ax in _SPATIAL or ax == "c":
-            idx.append(slice(None))
-        elif ax == "z":
-            idx.append(shape[i] // 2)
-        else:
-            idx.append(0)
-    data = np.asarray(arr[tuple(idx)])
-    if "c" in axes:
-        c_axis = [ax for ax in axes if ax in ("c", "y", "x")].index("c")
-        data = np.moveaxis(data, c_axis, 0)
-    else:
-        data = data[None]
-    out = []
-    for ci in range(dim_c):
-        plane = data[min(ci, data.shape[0] - 1)]
-        out.append((float(plane.min()), float(plane.max())))
-    return out
-
-
 def _block_key(img: ngff.NgffImage, level: int, t: int, c: int, z: int, tx: int, ty: int) -> tuple:
     """Identity of the zarr chunk block a tile request will read (for in-flight dedupe)."""
     arr = img.levels[level]
@@ -351,10 +317,15 @@ class ZarrBridgeMixin:
         dim_c = img.size("c")
         channels = _channel_settings_from_omero({"omero": {"channels": img.omero_channels}}, dim_c, out_dtype)
         if not img.omero_channels:
-            for ch, (lo, hi) in zip(channels, _default_channel_ranges(img, dim_c)):
-                if hi > lo:
-                    ch["data_min"], ch["data_max"] = lo, hi
-                    ch["min"], ch["max"] = 0.0, 1.0
+            for ch, (abs_min, abs_max, lo, hi) in zip(channels, sample_channel_ranges(img)):
+                if abs_max > abs_min:
+                    span = abs_max - abs_min
+                    ch["data_min"], ch["data_max"] = abs_min, abs_max
+                    ch["min"], ch["max"] = (lo - abs_min) / span, (hi - abs_min) / span
+                    if ch["max"] <= ch["min"]:      # near-constant plane: show the full range
+                        ch["min"], ch["max"] = 0.0, 1.0
+        for ch, name in zip(channels, getattr(img, "channel_names", None) or []):
+            ch["name"] = name
 
         with self.hold_trait_notifications():
             self.dim_t = img.size("t")

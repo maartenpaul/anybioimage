@@ -57,3 +57,27 @@ def test_array_source_serves_through_read_tile_block(a):
     assert (w, h) == (188, 88)
     np.testing.assert_array_equal(
         np.frombuffer(raw, out).reshape(h, w), a[0, 0, 0, 512:, 512:].astype(out))
+
+
+def test_sample_channel_ranges_percentile_window():
+    from anybioimage.chunk_source import sample_channel_ranges
+    a = np.full((3, 2, 1, 64, 64), 100, np.uint16)
+    a[:, 1] = 500
+    a[2, 0, 0, 0, 0] = 60000          # one hot pixel in the last timepoint
+    r = sample_channel_ranges(ArraySource(a))
+    assert r[0][0] == 100 and r[0][1] == 60000 and r[0][3] < 1000   # hot pixel does not set the window
+    assert r[1][:2] == (500.0, 500.0)
+
+
+def test_sample_channel_ranges_too_big_returns_empty():
+    from anybioimage.chunk_source import sample_channel_ranges
+    assert sample_channel_ranges(ArraySource(np.zeros((1, 1, 1, 64, 64), np.uint8)), max_pixels=10) == []
+
+
+def test_sample_channel_ranges_ignores_nan():
+    from anybioimage.chunk_source import sample_channel_ranges
+    a = np.ones((1, 1, 1, 32, 32), np.float32)
+    a[0, 0, 0, 0, 0] = np.nan
+    a[0, 0, 0, 1, 1] = 3.0
+    lo, hi, _, _ = sample_channel_ranges(ArraySource(a))[0]
+    assert (lo, hi) == (1.0, 3.0)

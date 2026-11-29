@@ -238,6 +238,17 @@ def test_attach_bridge_without_omero_samples_lowest_level(viv, v04_sloppy_store)
     assert ch["name"] == "Ch 0"
 
 
+def test_attach_bridge_array_sets_percentile_window(viv):
+    from anybioimage.chunk_source import ArraySource
+    a = np.full((1, 1, 1, 64, 64), 100, np.uint16)
+    a[0, 0, 0, :8] = 1100
+    a[0, 0, 0, 0, 0] = 60000
+    viv._attach_bridge(ArraySource(a, channel_names=["DAPI"]))
+    ch = viv._channel_settings[0]
+    assert ch["data_min"] == 100 and ch["data_max"] == 60000 and 0 < ch["max"] < 0.1
+    assert ch["name"] == "DAPI"
+
+
 def test_chunk_request_replies_with_bytes(viv, v04_store):
     viv._attach_bridge(ngff.open_image(v04_store))
     viv._handle_custom_msg({"kind": "chunk", "requestId": 7, "level": 1, "t": 1, "c": 2, "z": 0,
