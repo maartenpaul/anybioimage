@@ -34,7 +34,7 @@ def test_bridge_plane_max_side_picks_a_lower_level(viv):
     viv.set_image(np.zeros((1, 1, 1, 4096, 2048), np.uint8))
     assert viv._bridge_plane(0, 0, 0, max_side=1024).shape == (1024, 512)
     assert viv._bridge_plane(0, 0, 0).shape == (4096, 2048)
-    assert viv._bridge_plane(0, 0, 0, max_side=10).shape == (512, 256)    # lowest level there is
+    assert viv._bridge_plane(0, 0, 0, max_side=10).shape == (10, 5)       # lowest level, every 52nd pixel
 
 
 def test_bridge_plane_on_store_without_c_axis(viv, v04_sloppy_store):
@@ -93,3 +93,37 @@ def test_viewer_height_trait(viv):
     assert v.viewer_height == 720
     assert v.trait_metadata("viewer_height", "sync") is True
     v.close()
+
+
+def test_bridge_plane_max_side_strides_when_no_level_fits(viv):
+    from anybioimage import ngff
+
+    class Flat:                                   # one level only, like a flat zarr without a pyramid
+        def __init__(self, a):
+            self.a, self.shape, self.dtype, self.chunks = a, a.shape, a.dtype, (1, 1, 1, 512, 512)
+
+        def __getitem__(self, idx):
+            return self.a[idx]
+
+    a = np.arange(1 * 1 * 1 * 3000 * 5000, dtype=np.uint32).reshape(1, 1, 1, 3000, 5000)
+    img = ngff.NgffImage(group=None, version="0.4", axes=list("tczyx"), levels=[Flat(a)],
+                         dtype=a.dtype, omero_channels=[{"label": "c"}])
+    viv._attach_bridge(img)
+    plane = viv._bridge_plane(0, 0, 0, max_side=2048)
+    assert max(plane.shape) <= 2048 and plane.shape == (1000, 1667)
+    np.testing.assert_array_equal(plane, a[0, 0, 0, ::3, ::3])
+    assert viv._bridge_plane(0, 0, 0).shape == (3000, 5000)
+
+
+def test_requests_for_a_plane_the_image_does_not_have_are_ignored(viv):
+    viv.set_image(np.full((1, 1, 1, 64, 64), 7, np.uint16))
+    viv._histogram_request = {"channel": 3, "t": 0, "z": 0, "timestamp": 1}      # no channel 3
+    assert viv._histogram_data["counts"] == [0] * 256
+    before = [dict(c) for c in viv._channel_settings]
+    viv._auto_contrast_request = {"channel": 0, "t": 9, "z": 0, "timestamp": 2}  # no t=9
+    assert viv._channel_settings == before
+
+
+def test_viv_viewer_does_not_load_the_canvas2d_stylesheet(viv):
+    assert ".bioimage-viewer" not in (viv._css or "")
+    assert ".bioimage-viewer" in BioImageViewer()._css

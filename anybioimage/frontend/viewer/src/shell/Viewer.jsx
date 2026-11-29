@@ -69,6 +69,12 @@ export function Viewer({ model }) {
     if (!exists) setActive(channels.length ? 'ch:0' : 'shapes');
   }, [active, channels.length, masks]);
 
+  // A drawing tool chosen from Python (viewer.tool_mode = "draw") brings the shapes layer forward.
+  useEffect(() => {
+    if (toolMode !== 'pan') setActive('shapes');
+    setDraft(null);
+  }, [toolMode]);
+
   const shapesActive = active === 'shapes';
   const tool = shapesActive ? toolMode : 'pan';
 
@@ -130,6 +136,7 @@ export function Viewer({ model }) {
   const onPointer = useCallback(({ type, screen, image, event }) => {
     const inside = image[0] >= 0 && image[1] >= 0 && image[0] <= imageW && image[1] <= imageH;
     if (type === 'leave') { cursorStore.set(null); return; }
+    if (type === 'cancel') { setDraft((d) => (d?.kind === 'rect' ? null : d)); return; }
     if (type === 'move') cursorStore.set(inside ? [Math.round(image[0]), Math.round(image[1])] : null);
     if (tool === 'pan' || (event.button !== undefined && event.button > 0)) return;
     const p = clamp(image);
@@ -154,7 +161,7 @@ export function Viewer({ model }) {
       } else if (type === 'up' && draft?.kind === 'rect') {
         const rect = rectFromDrag(draft.a, p);
         setDraft(null);
-        if (rectIsValid(rect)) {
+        if (rectIsValid(rect, scaleOf(viewState))) {
           setTraits(model, { _rois_data: [...(model.get('_rois_data') || []), { id: makeId('roi_'), ...rect, t, z }] });
         }
       }

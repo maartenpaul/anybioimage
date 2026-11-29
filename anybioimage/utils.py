@@ -119,66 +119,66 @@ def array_to_fast_png_base64(data: np.ndarray) -> str:
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
-_LABEL_LUT_MAX = 1 << 22      # direct colour table up to ~4 M label values (16 MB)
 _LABEL_HASH = 2654435761
 
 
 def _color_labels(labels: np.ndarray) -> np.ndarray:
     """RGBA picture of ``labels``: one fixed colour per label value, 0 transparent.
 
-    One table lookup per pixel, so the cost does not grow with the number of
-    labels (the previous per-label loop took ~0.7 s for 40 labels at 3 MP).
+    The colour is the low 24 bits of ``label * 2654435761``, computed per pixel
+    in wrapping uint32 arithmetic. The cost depends only on the number of
+    pixels, not on how many labels there are or how large their values are
+    (the earlier per-label loop took ~0.7 s for 40 labels at 3 MP).
     """
-    lo, hi = (int(labels.min()), int(labels.max())) if labels.size else (0, 0)
-    if lo >= 0 and hi < _LABEL_LUT_MAX:
-        seed = np.arange(hi + 1, dtype=np.uint64) * np.uint64(_LABEL_HASH)
-        lut = np.empty((hi + 1, 4), dtype=np.uint8)
-        lut[:, 0] = (seed >> np.uint64(16)) & np.uint64(0xFF)
-        lut[:, 1] = (seed >> np.uint64(8)) & np.uint64(0xFF)
-        lut[:, 2] = seed & np.uint64(0xFF)
-        lut[:, 3] = 255
-        lut[0] = 0
-        return lut[labels]
-    # Negative or very large label values: colour the distinct values one by one.
-    values, inverse = np.unique(labels, return_inverse=True)
-    lut = np.zeros((len(values), 4), dtype=np.uint8)
-    for i, value in enumerate(values.tolist()):
-        if value == 0:
-            continue
-        seed = int(value) * _LABEL_HASH
-        lut[i] = ((seed >> 16) & 0xFF, (seed >> 8) & 0xFF, seed & 0xFF, 255)
-    return lut[inverse.reshape(labels.shape)]
+    seed = labels.astype(np.uint32) * np.uint32(_LABEL_HASH)
+    rgba = np.empty((*labels.shape, 4), dtype=np.uint8)
+    rgba[..., 0] = (seed >> np.uint32(16)).astype(np.uint8)
+    rgba[..., 1] = (seed >> np.uint32(8)).astype(np.uint8)
+    rgba[..., 2] = seed.astype(np.uint8)
+    rgba[..., 3] = np.where(labels != 0, 255, 0)      # label 0 hashes to 0, so background is all zero
+    return rgba
 
 
-def _neighbours(a: np.ndarray, fill) -> list[np.ndarray]:
-    """``a`` and its four edge neighbours; outside the image counts as ``fill``."""
+def _shifted(a: np.ndarray, fill) -> list[np.ndarray]:
+    """The four edge neighbours of every pixel; outside the image counts as ``fill``."""
     p = np.pad(a, 1, mode="constant", constant_values=fill)
-    return [a, p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]]
+    return [p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]]
 
 
 def _contour_labels(labels: np.ndarray, width: int) -> np.ndarray:
-    """Label image holding only outlines: the outermost pixel ring of every
-    object plus ``width`` pixels around it; everything else 0."""
-    around = _neighbours(labels, 0)
-    differs = np.zeros(labels.shape, dtype=bool)
-    for nb in around[1:]:
-        differs |= nb != labels
-    out = np.where((labels != 0) & differs, labels, 0).astype(labels.dtype, copy=False)
+    """Label image holding only outlines; everything else 0.
 
-    # Grow outward into background. Where two objects reach the same pixel the
-    # larger label value wins, as with the old ascending per-label loop.
-    signed = np.issubdtype(labels.dtype, np.signedinteger)
-    none = np.iinfo(labels.dtype).min if signed else 0
-    grown = labels
+    Each object paints its outermost pixel ring and every pixel within
+    ``width`` steps outside it, also where that lies inside a neighbouring
+    object; where several objects paint a pixel the largest label value wins.
+    This is what drawing the objects one by one in ascending order gives
+    (dilate by ``width``, minus the object eroded by one), computed for all
+    objects at once: the two largest distinct labels within ``width`` steps
+    are carried outward, so "largest label here that is not my own" is known.
+    """
+    work = np.int64 if labels.dtype.itemsize >= 8 or labels.dtype == np.uint32 else np.int32
+    none = np.iinfo(work).min
+    own = labels.astype(work)
+    own[own == 0] = none
+
+    ring = np.zeros(labels.shape, dtype=bool)
+    for nb in _shifted(labels, 0):
+        ring |= nb != labels
+    ring &= labels != 0
+
+    first, second = own, np.full(labels.shape, none, dtype=work)
     for _ in range(max(int(width), 0)):
-        source = np.where(grown == 0, none, grown) if signed else grown
-        best = np.maximum.reduce(_neighbours(source, none)[1:])
-        reached = (grown == 0) & (best != none)
-        if not reached.any():
-            break
-        grown = np.where(reached, best, grown)
-        out = np.where(reached, best, out)
-    return out
+        n1, n2 = first, second
+        for b1, b2 in zip(_shifted(first, none), _shifted(second, none)):
+            hi = np.maximum(n1, b1)
+            lo = np.minimum(n1, b1)
+            n2 = np.maximum(np.where(lo != hi, lo, none), np.maximum(n2, b2))
+            n1 = hi
+        first, second = n1, n2
+
+    other = np.where(first != own, first, second)
+    painted = np.maximum(np.where(ring, own, none), other)
+    return np.where(painted == none, 0, painted)
 
 
 def labels_to_rgba(
@@ -194,13 +194,13 @@ def labels_to_rgba(
     Returns:
         RGBA image as uint8 array (H, W, 4)
     """
-    labels = np.asarray(labels)
-    if labels.ndim > 2:
-        labels = labels.reshape(labels.shape[:2])
+    labels = np.squeeze(np.asarray(labels))
+    if labels.ndim != 2:
+        raise ValueError(f"labels must be a 2D array of label values, got shape {labels.shape}")
     if labels.dtype == bool:
         labels = labels.astype(np.uint8)
     elif not np.issubdtype(labels.dtype, np.integer):
-        labels = labels.astype(np.int64)
+        labels = np.nan_to_num(labels).astype(np.int64)
     if contours_only:
         labels = _contour_labels(labels, contour_width)
     return _color_labels(labels)

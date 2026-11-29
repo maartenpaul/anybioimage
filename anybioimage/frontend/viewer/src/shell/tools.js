@@ -2,6 +2,7 @@
 // level-0 image pixels; sizes named "screen" are in CSS pixels.
 
 export const RECT_MIN_SIZE = 5;        // image px; smaller drags are discarded
+export const RECT_MIN_SCREEN_PX = 4;   // and so are drags shorter than this on screen
 export const POLYGON_CLOSE_PX = 15;    // screen px around the first vertex
 export const POINT_HIT_PAD_PX = 5;     // screen px added to the point radius
 
@@ -19,8 +20,15 @@ export function rectFromDrag(a, b) {
   return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
 }
 
-export function rectIsValid(r) {
-  return r.width > RECT_MIN_SIZE && r.height > RECT_MIN_SIZE;
+/**
+ * A drag counts as a rectangle when it is more than 5 image px each way and,
+ * given the zoom `scale` (screen px per image px), at least 4 screen px: zoomed
+ * out, a click that slips a pixel or two would otherwise leave a speck (and
+ * start a SAM run on it).
+ */
+export function rectIsValid(r, scale = Infinity) {
+  if (!(r.width > RECT_MIN_SIZE && r.height > RECT_MIN_SIZE)) return false;
+  return r.width * scale >= RECT_MIN_SCREEN_PX && r.height * scale >= RECT_MIN_SCREEN_PX;
 }
 
 export function polygonCanClose(points, cursorScreen, firstScreen) {

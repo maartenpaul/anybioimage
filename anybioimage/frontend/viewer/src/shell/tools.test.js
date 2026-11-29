@@ -21,6 +21,12 @@ describe('rectangle', () => {
     expect(rectIsValid({ width: 9, height: 5 })).toBe(false);
     expect(rectIsValid({ width: 6, height: 6 })).toBe(true);
   });
+  it('zoomed out, a hand jitter of a few screen px is not a rectangle', () => {
+    // 10 image px at 31% zoom is 3 screen px: a click that slipped, not a drag.
+    expect(rectIsValid({ width: 10, height: 10 }, 0.31)).toBe(false);
+    expect(rectIsValid({ width: 13, height: 13 }, 0.31)).toBe(true);     // 4 screen px
+    expect(rectIsValid({ width: 6, height: 6 }, 8)).toBe(true);
+  });
 });
 
 describe('polygon', () => {

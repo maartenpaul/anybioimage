@@ -139,12 +139,12 @@ export function Canvas({
   const selections = imageProps?.selections;
   const pending = useRef(false);
   useEffect(() => {
-    if (!selections) return undefined;
+    if (!selections || !imageVisible) { pending.current = false; setLoading(false); return undefined; }
     pending.current = true;
     const show = setTimeout(() => { if (pending.current) setLoading(true); }, LOADING_BADGE_DELAY_MS);
     const giveUp = setTimeout(() => { pending.current = false; setLoading(false); }, LOADING_GIVE_UP_MS);
     return () => { clearTimeout(show); clearTimeout(giveUp); };
-  }, [selections]);
+  }, [selections, imageVisible]);
   const onViewportLoad = useMemo(() => () => { pending.current = false; setLoading(false); }, []);
 
   const isBridge = zarrSource?.mode === 'bridge';
@@ -208,6 +208,8 @@ export function Canvas({
       onPointerMove={emit('move')}
       onPointerUp={emit('up')}
       onPointerLeave={emit('leave')}
+      onPointerCancel={emit('cancel')}
+      onLostPointerCapture={emit('cancel')}
       onClick={emit('click')}
       onDoubleClick={emit('dblclick')}
     >

@@ -67,7 +67,7 @@ export const CSS = `
 .abi-root select { height: 22px; background: var(--abi-raise); border: 1px solid var(--abi-line); border-radius: 4px; padding: 0 4px; max-width: 150px; }
 
 .abi-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.abi-bar { display: flex; align-items: center; gap: 2px; height: 36px; padding: 0 8px; flex: none;
+.abi-bar { display: flex; align-items: center; gap: 2px; height: 36px; padding: 0 8px; flex: none; overflow: hidden;
   background: var(--abi-panel); border-bottom: 1px solid var(--abi-line); }
 .abi-tool { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 5px; color: var(--abi-dim); }
 .abi-tool:hover { background: var(--abi-raise); color: var(--abi-text); }
@@ -75,7 +75,8 @@ export const CSS = `
 .abi-tool.abi-danger:hover { color: var(--abi-danger); }
 .abi-tool:disabled { opacity: .35; cursor: default; }
 .abi-sep { width: 1px; height: 16px; background: var(--abi-line); margin: 0 6px; }
-.abi-bar .abi-status { border: 0; padding: 0 2px; }
+.abi-bar .abi-tool { flex: none; }
+.abi-bar .abi-status { border: 0; padding: 0 2px; flex: 0 1 auto; min-width: 0; }
 
 .abi-stage { position: relative; flex: 1; min-height: 0; background: #050607; overflow: hidden; touch-action: none; }
 .abi-fill { position: absolute; inset: 0; }

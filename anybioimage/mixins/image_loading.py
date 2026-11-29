@@ -1363,10 +1363,12 @@ class ImageLoadingMixin:
         """Return normalized {min, max} for ch_idx using p2/p98 of the given slice."""
         t = t if t is not None else self.current_t
         z = z if z is not None else self.current_z
-        if self._has_pixels():
-            ch_data = self._get_slice_cached(t, ch_idx, z)
-        else:
+        if not self._has_pixels():
             return {"min": 0.0, "max": 1.0}
+        try:
+            ch_data = self._get_slice_cached(t, ch_idx, z)
+        except IndexError:      # a request for a plane the image no longer has
+            return {}
         p2, p98 = np.percentile(ch_data, [0.35, 99.65])
         ch_settings = self._channel_settings[ch_idx]
         data_min = ch_settings.get("data_min", float(ch_data.min()))
@@ -1399,6 +1401,8 @@ class ImageLoadingMixin:
         channels = range(len(self._channel_settings)) if channel == -1 else [channel]
         new_settings = list(self._channel_settings)
         for ch_idx in channels:
+            if not 0 <= ch_idx < len(new_settings):
+                continue
             result = self._compute_auto_contrast(ch_idx, t, z)
             new_settings[ch_idx] = {**new_settings[ch_idx], **result}
         self._channel_settings = new_settings
@@ -1415,12 +1419,13 @@ class ImageLoadingMixin:
         timestamp = request.get("timestamp")
 
         def compute_histogram(ch_idx):
-            if self._has_pixels():
-                ch_data = self._get_slice_cached(t, ch_idx, z)
-            else:
+            if not self._has_pixels():
                 return [0] * 256
-
-            ch_settings = self._channel_settings[ch_idx]
+            try:
+                ch_data = self._get_slice_cached(t, ch_idx, z)
+                ch_settings = self._channel_settings[ch_idx]
+            except IndexError:      # a request for a plane the image no longer has
+                return [0] * 256
             data_min = ch_settings.get("data_min", float(ch_data.min()))
             data_max = ch_settings.get("data_max", float(ch_data.max()))
             counts, _ = np.histogram(ch_data.ravel(), bins=256, range=(data_min, data_max))

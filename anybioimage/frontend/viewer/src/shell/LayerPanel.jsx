@@ -46,20 +46,34 @@ function Row({ active, onClick, children }) {
       aria-selected={active}
       tabIndex={0}
       onClick={onClick}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick(); } }}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;      // a key on the eye button or swatch is theirs
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick(); }
+      }}
     >{children}</div>
   );
 }
 
+const HISTOGRAM_DELAY_MS = 150;
+
 function ChannelControls({ model, channel, listIndex, dtype, t, z, onPatch }) {
   const index = channel.index ?? listIndex;
   const histogram = useModelTrait(model, '_histogram_data');
-  const gen = useModelTrait(model, '_zarr_source')?.gen;
+  const source = useModelTrait(model, '_zarr_source');
+  const gen = source?.gen;
+  // Histogram and Auto need pixels in the kernel; a store the browser fetches by URL has none there.
+  const hasKernelPixels = source?.mode === 'bridge';
   const [counts, setCounts] = useState(null);
 
+  // Wait until T/Z has settled: the kernel reads a plane for this, which
+  // should not happen for every frame of a scrub or of playback.
   useEffect(() => {
-    setTraits(model, { _histogram_request: { channel: index, t, z, timestamp: Date.now() } });
-  }, [model, index, t, z, gen]);
+    if (!hasKernelPixels) return undefined;
+    const timer = setTimeout(() => {
+      setTraits(model, { _histogram_request: { channel: index, t, z, timestamp: Date.now() } });
+    }, HISTOGRAM_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [model, index, t, z, gen, hasKernelPixels]);
   useEffect(() => { setCounts(null); }, [index, gen]);
   useEffect(() => {
     if (!histogram) return;
@@ -78,19 +92,21 @@ function ChannelControls({ model, channel, listIndex, dtype, t, z, onPatch }) {
       <div className="abi-ctl-head">
         <Swatch color={channel.color} label={channel.name} onChange={(color) => onPatch({ color })} />
         <span className="abi-ctl-title" title={channel.name}>{channel.name}</span>
-        <button
-          type="button"
-          className="abi-btn"
-          title="Set the display range from this plane (0.35 to 99.65 percentile)"
-          onClick={() => setTraits(model, { _auto_contrast_request: { channel: index, t, z, timestamp: Date.now() } })}
-        >Auto</button>
+        {hasKernelPixels && (
+          <button
+            type="button"
+            className="abi-btn"
+            title="Set the display range from this plane (0.35 to 99.65 percentile)"
+            onClick={() => setTraits(model, { _auto_contrast_request: { channel: index, t, z, timestamp: Date.now() } })}
+          >Auto</button>
+        )}
       </div>
-      <svg className="abi-hist" viewBox={`0 0 ${HIST_W} ${HIST_H}`} preserveAspectRatio="none" role="img"
+      {hasKernelPixels && <svg className="abi-hist" viewBox={`0 0 ${HIST_W} ${HIST_H}`} preserveAspectRatio="none" role="img"
         aria-label={`Intensity histogram of ${channel.name}`}>
         {path && <path d={path} fill={channel.color || '#ffffff'} fillOpacity="0.45" stroke="none" />}
         <line x1={lo * HIST_W} x2={lo * HIST_W} y1="0" y2={HIST_H} stroke="#dfe2e8" strokeWidth="1" vectorEffect="non-scaling-stroke" />
         <line x1={hi * HIST_W} x2={hi * HIST_W} y1="0" y2={HIST_H} stroke="#dfe2e8" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-      </svg>
+      </svg>}
       <label className="abi-field">
         <span>Min</span>
         <input type="range" min={0} max={SLIDER_STEPS} step={1} value={Math.round(lo * SLIDER_STEPS)}

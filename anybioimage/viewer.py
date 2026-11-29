@@ -190,6 +190,9 @@ class BioImageViewer(
             # Must be set BEFORE super().__init__ — anywidget snapshots _esm
             # from the instance during widget construction.
             self._esm = get_backend_esm(render_backend)
+            # The stylesheet below belongs to the Canvas2D UI; the viv shell
+            # injects its own, and unscoped rules here would leak into it.
+            self._css = ""
         super().__init__(**kwargs)
         self._mask_arrays = {}  # Store raw label arrays by mask id
         self._mask_caches = {}  # Cache rendered versions by mask id

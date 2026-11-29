@@ -531,3 +531,37 @@ class TestLabelsToRgbaFast:
         t0 = time.perf_counter()
         labels_to_rgba(labels)
         assert time.perf_counter() - t0 < 0.5      # the per-label loop took several seconds here
+
+
+class TestLabelsToRgbaReviewFixes:
+    def test_big_and_negative_label_values_are_fast(self):
+        import time
+        labels = np.zeros((2048, 2048), np.int64)
+        labels[100:200, 100:200] = 1 << 23
+        labels[300:400, 300:400] = -1
+        t0 = time.perf_counter()
+        rgba = labels_to_rgba(labels)
+        assert time.perf_counter() - t0 < 0.5
+        np.testing.assert_array_equal(rgba[90:410:20, 90:410:20],
+                                      _labels_to_rgba_reference(labels)[90:410:20, 90:410:20])
+
+    @pytest.mark.parametrize("width", [1, 2, 3])
+    def test_contours_match_reference_when_objects_touch(self, width):
+        pytest.importorskip("scipy")
+        grid = np.kron(np.arange(1, 17).reshape(4, 4), np.ones((10, 10), int)).astype(np.uint16)
+        rng = np.random.default_rng(5)
+        blobs = np.zeros((60, 60), np.int32)
+        for k in range(1, 12):
+            y, x = rng.integers(0, 50, 2)
+            blobs[y:y + rng.integers(4, 12), x:x + rng.integers(4, 12)] = k
+        for labels in (grid, blobs, np.where(blobs == 3, -4, blobs)):
+            np.testing.assert_array_equal(
+                labels_to_rgba(labels, contours_only=True, contour_width=width),
+                _labels_to_rgba_reference(labels, contours_only=True, contour_width=width))
+
+    def test_float_and_extra_axis_labels(self):
+        labels = np.zeros((1, 8, 8), np.float32)
+        labels[0, 2:4, 2:4] = 3.0
+        np.testing.assert_array_equal(labels_to_rgba(labels), _labels_to_rgba_reference(labels[0].astype(np.int64)))
+        with pytest.raises(ValueError, match="2D"):
+            labels_to_rgba(np.zeros((4, 4, 3), np.uint8))

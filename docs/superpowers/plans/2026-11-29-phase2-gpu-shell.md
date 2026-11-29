@@ -168,3 +168,32 @@ mask download, HCS plates and scenes in the new shell, cell re-run cleanup, touc
 Firefox / Safari, "url" mode in the new shell.
 
 Screenshots: `docs/superpowers/plans/2026-11-29-gpu-shell-screens/` in the main checkout.
+
+### After the branch review (same day)
+
+Checked in the browser afterwards: an HCS plate (well and FOV dropdowns switch the image), a
+local OME-Zarr without a channel axis, and a remote IDR store in "url" mode all render and
+respond in the new shell, no console errors.
+
+A fresh-context review found no critical and six important issues; all six are fixed, each
+with a test or a browser check:
+
+- Enter on a layer row's eye button selected the row instead of toggling it.
+- `viewer.tool_mode = "draw"` from Python was ignored unless the Shapes layer was active.
+- Mask colouring was slow for negative or very large label values (1.9 s); it is now a
+  per-pixel hash with the same colours, independent of the label values (about 75 ms at 3 MP).
+- Outline width was not applied between touching objects; outlines now match the original
+  per-object drawing exactly, also where objects touch (tested against the old code).
+- At low zoom a click that slipped a few pixels left a speck rectangle (and a SAM run); a
+  rectangle now also needs 4 screen pixels.
+- Histogram and Auto on a store without a pyramid read full planes; they now read every n-th
+  pixel, and the histogram request waits 150 ms so scrubbing and playback do not trigger it.
+
+Also fixed: no histogram or Auto button in "url" mode (the kernel has no pixels there), no
+"Loading" badge while the image layer is hidden, a rectangle draft is dropped when the pointer
+is cancelled, requests for a plane the image no longer has are ignored, the Canvas2D
+stylesheet is no longer loaded into the viv widget.
+
+Deferred minors: each mask edit re-sends every mask's PNG and can race `add_mask` /
+`remove_mask`; mask image decodes restart on every `_masks_data` change; the toolbar clips
+below about 460 px width; the SAM composite ignores the 6-channel cap and LUT colours.
