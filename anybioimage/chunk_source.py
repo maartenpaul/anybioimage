@@ -7,6 +7,9 @@ provides it for zarr stores; the classes here provide it for in-RAM arrays.
 """
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
+
 import numpy as np
 
 TILE = 512
@@ -85,6 +88,89 @@ class ArraySource(_SourceBase):
         self.omero_channels: list = []
         self.channel_names = [str(n) for n in channel_names]
         self.levels = [_ArrayLevel(arr, 2 ** n) for n in range(_n_levels(*arr.shape[3:]))]
+
+
+
+class _PlaneCache:
+    """Thread-safe LRU of whole YX planes, bounded by bytes.
+
+    Concurrent requests for one plane (the four tiles of a plane usually land
+    on four bridge workers at once) wait for a single read.
+    """
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = int(max_bytes)
+        self._d: OrderedDict[tuple, np.ndarray] = OrderedDict()
+        self._nbytes = 0
+        self._lock = threading.Lock()
+        self._loading: dict[tuple, threading.Lock] = {}
+
+    def get(self, key: tuple, load) -> np.ndarray:
+        with self._lock:
+            hit = self._d.get(key)
+            if hit is not None:
+                self._d.move_to_end(key)
+                return hit
+            key_lock = self._loading.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._lock:
+                hit = self._d.get(key)
+                if hit is not None:
+                    return hit
+            try:
+                plane = np.asarray(load())
+                with self._lock:
+                    self._d[key] = plane
+                    self._nbytes += plane.nbytes
+                    while self._nbytes > self.max_bytes and len(self._d) > 1:
+                        _, old = self._d.popitem(last=False)
+                        self._nbytes -= old.nbytes
+            finally:
+                with self._lock:
+                    self._loading.pop(key, None)
+        return plane
+
+
+class _LazyLevel:
+    """One level of a lazily read TCZYX array; reads go through the plane cache."""
+
+    def __init__(self, arr, level: int, cache: _PlaneCache):
+        self._a, self._level, self._cache = arr, level, cache
+        self.shape = tuple(int(s) for s in arr.shape)
+        self.dtype = np.dtype(arr.dtype)
+        self.chunks = _tile_chunks(self.shape)
+
+    def _plane(self, t: int, c: int, z: int) -> np.ndarray:
+        return self._cache.get((self._level, t, c, z), lambda: self._a[t, c, z])
+
+    def __getitem__(self, idx):
+        idx = tuple(idx) + (slice(None),) * (5 - len(idx))
+        spans = [range(*i.indices(n)) if isinstance(i, slice) else range(int(i), int(i) + 1)
+                 for i, n in zip(idx[:3], self.shape[:3])]
+        ys, xs = idx[3], idx[4]
+        block = np.stack([
+            np.stack([
+                np.stack([self._plane(t, c, z)[ys, xs] for z in spans[2]])
+                for c in spans[1]])
+            for t in spans[0]])
+        squeeze = tuple(ax for ax, i in enumerate(idx[:3]) if not isinstance(i, slice))
+        return block.squeeze(axis=squeeze) if squeeze else block
+
+
+class LazyPlaneSource(_SourceBase):
+    """Lazily read TCZYX levels (e.g. dask arrays from bioio) served as tiles.
+
+    Each element of ``levels`` is a 5D array-like where ``arr[t, c, z]`` gives
+    one YX plane. Readers of flat files decode whole planes, so a plane is read
+    once and kept in a byte-bounded LRU shared by all levels.
+    """
+
+    def __init__(self, levels, dtype, channel_names=(), cache_bytes: int = 256 * 1024 ** 2):
+        self.dtype = np.dtype(dtype).newbyteorder("=")
+        self.omero_channels: list = []
+        self.channel_names = [str(n) for n in channel_names]
+        cache = _PlaneCache(cache_bytes)
+        self.levels = [_LazyLevel(arr, i, cache) for i, arr in enumerate(levels)]
 
 
 _SAMPLE_MAX_PIXELS = 4 * 1024 * 1024

@@ -277,6 +277,7 @@ class ZarrBridgeMixin:
 
     def _init_bridge(self) -> None:
         self._bridge_image: ngff.NgffImage | None = None
+        self._bridge_bioimage = None    # BioImage behind the bridged source, for scene switches
         self._bridge_dtype = np.dtype("uint16")
         # Bumped on every attach/detach; part of every cache and in-flight key so
         # a worker still reading the previous image can never publish its tiles
@@ -357,6 +358,7 @@ class ZarrBridgeMixin:
         with self._bridge_inflight_lock:
             self._bridge_gen += 1
             self._bridge_image = img
+            self._bridge_bioimage = None    # set again by the bioio path after attaching
             self._bridge_dtype = dtype
             self._bridge_cache.clear()
             stale = list(self._bridge_inflight.values())

@@ -81,3 +81,47 @@ def test_sample_channel_ranges_ignores_nan():
     a[0, 0, 0, 1, 1] = 3.0
     lo, hi, _, _ = sample_channel_ranges(ArraySource(a))[0]
     assert (lo, hi) == (1.0, 3.0)
+
+
+class CountingLevel:
+    """5D array-like that counts reads."""
+
+    def __init__(self, a):
+        self.a, self.reads = a, 0
+        self.shape, self.dtype = a.shape, a.dtype
+
+    def __getitem__(self, idx):
+        self.reads += 1
+        return self.a[idx]
+
+
+def test_lazy_plane_source_reads_plane_once():
+    from anybioimage.chunk_source import LazyPlaneSource
+    data = np.arange(2 * 1 * 1 * 1024 * 1024, dtype=np.uint16).reshape(2, 1, 1, 1024, 1024)
+    lv = CountingLevel(data)
+    s = LazyPlaneSource([lv], lv.dtype)
+    out = zb.viv_dtype(s.dtype)
+    for tx, ty in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        tiles = zb.read_tile_block(s, 0, 1, 0, 0, tx, ty, 512, out, 1 << 30)
+    assert lv.reads == 1
+    w, h, raw = tiles[(0, 1, 0, 0, 1, 1)]
+    np.testing.assert_array_equal(np.frombuffer(raw, out).reshape(h, w), data[1, 0, 0, 512:, 512:])
+
+
+def test_lazy_plane_source_cache_is_bounded():
+    from anybioimage.chunk_source import LazyPlaneSource
+    lv = CountingLevel(np.zeros((8, 1, 1, 512, 512), np.uint16))
+    s = LazyPlaneSource([lv], lv.dtype, cache_bytes=3 * 512 * 512 * 2)
+    for t in range(8):
+        zb.read_tile_block(s, 0, t, 0, 0, 0, 0, 512, np.dtype("uint16"), 1 << 30)
+    zb.read_tile_block(s, 0, 0, 0, 0, 0, 0, 512, np.dtype("uint16"), 1 << 30)
+    assert lv.reads == 9            # plane 0 was evicted and read again
+
+
+def test_lazy_plane_source_levels_and_ranges():
+    from anybioimage.chunk_source import LazyPlaneSource, sample_channel_ranges
+    a = np.full((2, 2, 3, 1024, 1024), 7, np.uint16)
+    s = LazyPlaneSource([CountingLevel(a), CountingLevel(a[..., ::2, ::2])], a.dtype, channel_names=["a", "b"])
+    assert [lv.shape for lv in s.levels] == [(2, 2, 3, 1024, 1024), (2, 2, 3, 512, 512)]
+    assert s.levels[1].chunks == (1, 1, 1, 512, 512) and s.channel_names == ["a", "b"]
+    assert sample_channel_ranges(s) == [(7.0, 7.0, 7.0, 7.0)] * 2

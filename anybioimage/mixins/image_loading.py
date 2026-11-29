@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from ..chunk_source import ArraySource, as_tczyx
+from ..chunk_source import ArraySource, LazyPlaneSource, as_tczyx
 from ..utils import (
     CHANNEL_COLORS,
     array_to_base64,
@@ -294,7 +294,8 @@ class ImageLoadingMixin:
             self._attach_source(ArraySource(as_tczyx(data)))
             return
         if backend == "viv":
-            logger.info("BioImage input on viv backend; rendering via Canvas2D pipeline.")
+            self._set_bioimage_bridge(_private_bioimage(data))
+            return
         if is_bioimage:
             self._set_bioimage(data)
         else:
@@ -308,6 +309,47 @@ class ImageLoadingMixin:
             self._level_shape = []
             self.scenes = []
         self._attach_bridge(src)
+
+    def _set_bioimage_bridge(self, img) -> None:
+        """Serve the current scene of a BioImage through the bridge (viv backend).
+
+        Small images are read into RAM once; larger ones stay lazy, one level
+        per native resolution level, read a plane at a time.
+        """
+        try:
+            names = [str(n) for n in (img.channel_names or [])]
+        except Exception:
+            names = []
+        d = img.dims
+        try:
+            itemsize = np.dtype(img.dtype).itemsize
+        except (TypeError, AttributeError):
+            itemsize = 2
+        src = None
+        if d.T * d.C * d.Z * d.Y * d.X * itemsize <= _EAGER_LOAD_BYTES:
+            try:
+                arr = np.asarray(img.get_image_dask_data("TCZYX").compute())
+                src = ArraySource(arr, channel_names=names)
+            except Exception as e:
+                logger.warning("Eager load failed, falling back to lazy loading: %s", e)
+        if src is None:
+            native = getattr(img, "resolution_levels", None)
+            n_levels = len(native) if isinstance(native, (list, tuple)) and len(native) > 1 else 1
+            levels = []
+            for i in range(n_levels):
+                if n_levels > 1:
+                    img.set_resolution_level(native[i])
+                levels.append(img.get_image_dask_data("TCZYX"))
+            if n_levels > 1:
+                img.set_resolution_level(native[0])
+            src = LazyPlaneSource(levels, levels[0].dtype, channel_names=names)
+        self._attach_source(src)
+        self._bridge_bioimage = img
+        scenes = [str(s) for s in (getattr(img, "scenes", None) or [])]
+        if scenes:
+            with self.hold_trait_notifications():
+                self.scenes = scenes
+                self.current_scene = str(getattr(img, "current_scene", scenes[0]))
 
     def _set_zarr_path(self, data, storage_options: dict | None, backend: str) -> None:
         """Kernel-openable zarr (local / fsspec / Group): chunk bridge on viv,
@@ -1482,6 +1524,12 @@ class ImageLoadingMixin:
         """Observer callback when scene changes."""
         new_scene = change.get("new", "")
         old_scene = change.get("old", "")
+        bridged = getattr(self, "_bridge_bioimage", None)
+        if bridged is not None:
+            if new_scene and new_scene != getattr(bridged, "current_scene", new_scene):
+                bridged.set_scene(new_scene)
+                self._set_bioimage_bridge(bridged)
+            return
         # Skip if no actual scene change or during initial setup (old was empty)
         if self._bioimage is None or not new_scene or new_scene == old_scene or not old_scene:
             return
