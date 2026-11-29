@@ -600,3 +600,63 @@ def test_workers_order_and_fifo_within_order():
     assert done.wait(5)
     assert ran == ["b", "c", "a"]
     pool.shutdown()
+
+
+# --- tile compression ---------------------------------------------------------
+
+
+def _decode(payload: bytes, itemsize: int) -> bytes:
+    import zlib
+    raw = np.frombuffer(zlib.decompress(payload), np.uint8)
+    return raw.reshape(itemsize, -1).T.tobytes() if itemsize > 1 else raw.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "float32"])
+def test_encode_tile_roundtrip(dtype):
+    a = (np.arange(64 * 48) % 300).astype(dtype)
+    payload = zb.encode_tile(a.tobytes(), a.dtype.itemsize)
+    assert payload is not None and len(payload) < a.nbytes / 2
+    assert _decode(payload, a.dtype.itemsize) == a.tobytes()
+
+
+def test_encode_tile_gives_up_on_incompressible_data():
+    noise = np.random.default_rng(0).integers(0, 256, 64 * 64, dtype=np.uint8)
+    assert zb.encode_tile(noise.tobytes(), 1) is None
+
+
+def test_batch_with_deflate_gets_compressed_replies(viv, v04_store):
+    viv._attach_bridge(ngff.open_image(v04_store))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "deflate": True,
+                            "tiles": [_tile(1), _tile(2, tx=1)]}, [])
+    _wait_sent(viv, 2)
+    raw = np.asarray(ngff.open_image(v04_store).levels[0][0, 0, 0, :32, :32]).astype("uint16").tobytes()
+    for content, buffers in viv._sent:
+        assert content["ok"] and content["enc"] == "zs" and len(buffers[0]) < 32 * 32 * 2
+    first = next(b for c, b in viv._sent if c["requestId"] == 1)
+    assert _decode(first[0], 2) == raw
+
+
+def test_batch_without_deflate_gets_raw_replies_even_after_a_compressed_one(viv, v04_store):
+    viv._attach_bridge(ngff.open_image(v04_store))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "deflate": True,
+                            "tiles": [_tile(1)]}, [])
+    _wait_sent(viv, 1)
+    viv._handle_custom_msg({"kind": "chunks", "client": "b", "seq": 1, "priority": 0, "tiles": [_tile(2)]}, [])
+    viv._handle_custom_msg({"kind": "chunk", **_tile(3)}, [])
+    _wait_sent(viv, 3)
+    for content, buffers in viv._sent[1:]:
+        assert content["ok"] and "enc" not in content and len(buffers[0]) == 32 * 32 * 2
+
+
+def test_compressed_cache_hit_is_answered_without_queueing(viv):
+    img, arr = _blocking_source()
+    arr.gate.set()
+    viv._attach_bridge(img)
+    msg = {"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "deflate": True}
+    viv._handle_custom_msg({**msg, "tiles": [_tile(1)]}, [])
+    _wait_sent(viv, 1)
+    arr.gate.clear()
+    viv._handle_custom_msg({**msg, "tiles": [_tile(2)]}, [])
+    assert _by_id(viv)[2]["enc"] == "zs"            # sent synchronously from the handler
+    assert viv._sent[1][1][0] == viv._sent[0][1][0]
+    arr.gate.set()

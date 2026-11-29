@@ -1,7 +1,8 @@
 """Kernel-side chunk bridge: serves per-level tiles of an ``NgffImage`` to Viv.
 
 Protocol (anywidget custom messages):
-  JS → Py  {"kind": "chunks", "client": str, "seq": int, "priority": 0 | 1, "tiles": [TILE, ...]}
+  JS → Py  {"kind": "chunks", "client": str, "seq": int, "priority": 0 | 1, "deflate": bool,
+            "tiles": [TILE, ...]}
            TILE = {"requestId": int, "level": int, "t": int, "c": int, "z": int,
                    "tx": int, "ty": int, "tileSize": int}
            ``seq`` counts the client's T/Z steps; ``priority`` 0 = visible, 1 = prefetch.
@@ -9,8 +10,15 @@ Protocol (anywidget custom messages):
   Py → JS  one reply per tile:
            {"kind": "chunk", "requestId": int, "ok": true, "w": int, "h": int, "dtype": str}
            + buffers=[raw native-endian C-order bytes (little-endian on all supported platforms), h*w elements]
+           With ``"enc": "zs"`` the buffer is zlib-deflated after a byte shuffle (all first
+           bytes of every element, then all second bytes, ...); sent only to batches that
+           set ``deflate`` and only when it makes the tile clearly smaller.
         or {"kind": "chunk", "requestId": int, "ok": false, "error": str}
         or {"kind": "chunk", "requestId": int, "ok": false, "stale": true}
+
+Why compress: under marimo every buffer travels as base64 inside JSON over a
+deflating websocket, which costs the server about 90 ms per 0.5 MB tile and
+sends tiles one after another. Halving the bytes halves the wait.
 
 Scheduling: visible tiles run before prefetch, newest batch first. A queued
 tile whose client has since moved to a later step is answered ``stale``
@@ -28,6 +36,7 @@ import itertools
 import logging
 import queue
 import threading
+import zlib
 from collections import OrderedDict
 
 import numpy as np
@@ -43,7 +52,30 @@ _VIV_DTYPES = {"uint8", "uint16", "uint32", "float32"}
 _SPATIAL = ("y", "x")
 
 TileKey = tuple  # cache key: (gen, level, t, c, z, ty, tx); read_tile_block emits it without gen
-TileValue = tuple  # (w, h, bytes)
+# (w, h, bytes) as read, or (w, h, payload, enc) once a compressed reply was
+# built for it: enc "zs" = shuffled + deflated, "raw" = tried, not worth it.
+TileValue = tuple
+
+_ZS_MIN_GAIN = 0.9   # keep a compressed tile only if it is under 90% of the raw size
+
+
+def encode_tile(raw: bytes, itemsize: int) -> bytes | None:
+    """Byte-shuffle and deflate one tile; ``None`` when that does not pay off.
+
+    Shuffling groups the high bytes of 16/32-bit pixels, which are nearly
+    constant in microscopy data, so even level-1 deflate shrinks them well.
+    """
+    data = np.frombuffer(raw, np.uint8)
+    if itemsize > 1:
+        data = np.ascontiguousarray(data.reshape(-1, itemsize).T)
+    payload = zlib.compress(data, 1)
+    return payload if len(payload) < len(raw) * _ZS_MIN_GAIN else None
+
+
+def decode_tile(payload: bytes, itemsize: int) -> bytes:
+    """Inverse of ``encode_tile``."""
+    data = np.frombuffer(zlib.decompress(payload), np.uint8)
+    return data.reshape(itemsize, -1).T.tobytes() if itemsize > 1 else data.tobytes()
 
 
 BRIDGE_WORKERS = 4
@@ -398,12 +430,13 @@ class ZarrBridgeMixin:
             return
         kind = content.get("kind")
         if kind == "chunk":
-            tiles, client, seq, priority = [content], None, 0, 0
+            tiles, client, seq, priority, deflate = [content], None, 0, 0, False
         elif kind == "chunks":
             tiles = [t for t in content.get("tiles") or [] if isinstance(t, dict)]
             client = str(content.get("client", ""))
             seq = int(content.get("seq", 0))
             priority = int(content.get("priority", 0))
+            deflate = bool(content.get("deflate"))
         else:
             return
         with self._bridge_inflight_lock:
@@ -416,33 +449,53 @@ class ZarrBridgeMixin:
             if img is None:
                 self._send_chunk_error(rid, "no bridged image attached")
                 continue
-            # Tiles already in the cache cost nothing: answer them right here.
+            # Tiles already in the cache in the wanted form cost nothing:
+            # answer them right here instead of queueing.
             try:
                 hit = self._bridge_cache.get((gen,) + self._tile_key(req))
             except (KeyError, TypeError, ValueError):
                 hit = None
-            if hit is not None:
-                self._send_chunk(rid, hit, dtype)
+            if hit is not None and (len(hit) == 4) == deflate:
+                self._send_chunk(rid, gen, self._tile_key(req), hit, dtype, deflate)
                 continue
             self._bridge_workers.submit(
-                functools.partial(self._serve_chunk, req, client, seq), order=order)
+                functools.partial(self._serve_chunk, req, client, seq, deflate), order=order)
 
     @staticmethod
     def _tile_key(req: dict) -> tuple:
         return (int(req.get("level", 0)), int(req.get("t", 0)), int(req.get("c", 0)),
                 int(req.get("z", 0)), int(req["ty"]), int(req["tx"]))
 
-    def _send_chunk(self, rid, tile: TileValue, dtype: np.dtype) -> None:
-        w, h, data = tile
+    def _send_chunk(self, rid, gen: int, key: tuple, tile: TileValue, dtype: np.dtype,
+                    deflate: bool) -> None:
+        """Reply with ``tile``, compressed when the batch asked for it.
+
+        The compressed form replaces the raw one in the cache, so the work is
+        done once per tile.
+        """
+        w, h, data = tile[:3]
+        enc = tile[3] if len(tile) == 4 else None
+        if deflate and enc is None:
+            payload = encode_tile(data, dtype.itemsize)
+            tile = (w, h, payload, "zs") if payload is not None else (w, h, data, "raw")
+            data, enc = tile[2], tile[3]
+            with self._bridge_inflight_lock:
+                if self._bridge_gen == gen:
+                    self._bridge_cache.put_many([((gen,) + key, tile)])
+        elif not deflate and enc == "zs":
+            data, enc = decode_tile(data, dtype.itemsize), None
+        reply = {"kind": "chunk", "requestId": rid, "ok": True, "w": w, "h": h, "dtype": dtype.name}
+        if enc == "zs":
+            reply["enc"] = "zs"
         with self._bridge_send_lock:
-            self.send({"kind": "chunk", "requestId": rid, "ok": True, "w": w, "h": h,
-                       "dtype": dtype.name}, buffers=[data])
+            self.send(reply, buffers=[data])
 
     def _send_chunk_error(self, rid, error: str) -> None:
         with self._bridge_send_lock:
             self.send({"kind": "chunk", "requestId": rid, "ok": False, "error": error})
 
-    def _serve_chunk(self, req: dict, client: str | None = None, seq: int = 0) -> None:
+    def _serve_chunk(self, req: dict, client: str | None = None, seq: int = 0,
+                     deflate: bool = False) -> None:
         rid = req.get("requestId")
         try:
             with self._bridge_inflight_lock:
@@ -456,7 +509,7 @@ class ZarrBridgeMixin:
                     self.send({"kind": "chunk", "requestId": rid, "ok": False, "stale": True})
                 return
             tile = self._bridge_tile(img, gen, key, int(req.get("tileSize", 512)), dtype)
-            self._send_chunk(rid, tile, dtype)
+            self._send_chunk(rid, gen, key, tile, dtype, deflate)
         except Exception as e:
             logger.debug("chunk request %r failed: %s", req, e)
             self._send_chunk_error(rid, f"{type(e).__name__}: {e}")

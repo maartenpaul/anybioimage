@@ -3,8 +3,12 @@
  * chunks from Python over the anywidget message channel.
  *
  * Protocol:
- *   JS → Py : { kind: "chunk", requestId, level, t, c, z, tx, ty, tileSize }
+ *   JS → Py : { kind: "chunks", client, seq, priority, tiles: [TILE, ...] } via a shared
+ *             BridgeClient (see bridge-client.js), or a single { kind: "chunk", ...TILE }
+ *             when no client is given. TILE = { requestId, level, t, c, z, tx, ty, tileSize }
  *   Py → JS : { kind: "chunk", requestId, ok, w, h, dtype } + buffers[0] (raw bytes)
+ *             or { kind: "chunk", requestId, ok: false, stale: true } for a tile of a
+ *             step the kernel saw superseded.
  *
  * Dtype strings from Python (numpy) are one of: "uint8", "uint16", "uint32", "float32".
  * Viv expects "Uint8" | "Uint16" | "Uint32" | "Float32" in its PixelSource `dtype`.
@@ -50,6 +54,29 @@ function toTypedArray(buf, Ctor) {
   return new Ctor(backing, offset, bytes / bpe);
 }
 
+/** True when this runtime can inflate tiles the kernel compressed. */
+export const CAN_INFLATE = typeof DecompressionStream !== 'undefined';
+
+/**
+ * Decode a tile sent with enc "zs": zlib-deflated after a byte shuffle (all
+ * first bytes of every element, then all second bytes, ...).
+ */
+async function inflateShuffled(buf, Ctor) {
+  const bytes = buf instanceof ArrayBuffer
+    ? new Uint8Array(buf) : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+  const shuffled = new Uint8Array(await new Response(stream).arrayBuffer());
+  const k = Ctor.BYTES_PER_ELEMENT;
+  if (k === 1) return new Ctor(shuffled.buffer);
+  const n = Math.floor(shuffled.length / k);
+  const out = new Uint8Array(n * k);
+  for (let j = 0; j < k; j++) {
+    const plane = shuffled.subarray(j * n, (j + 1) * n);
+    for (let i = 0, o = j; i < n; i++, o += k) out[o] = plane[i];
+  }
+  return new Ctor(out.buffer);
+}
+
 /**
  * Build a string cache key for a tile request.
  * Format: "t:c:z:level:tx:ty:tile"
@@ -60,9 +87,12 @@ function tileKey(t, c, z, level, tx, ty, tile) {
 
 export class AnywidgetPixelSource {
   constructor(model, {
-    shape, dtype, tileSize = 512, level = 0, labels, cacheSize = 128,
+    shape, dtype, tileSize = 512, level = 0, labels, cacheSize = 128, client = null,
   }) {
     this._model = model;
+    this._client = client;
+    // requestId → the tile message, kept so a stale reply can be asked again.
+    this._reqMsg = new Map();
     this._level = level;
     this._tileSize = tileSize;
     this._dtype = dtype;
@@ -98,13 +128,34 @@ export class AnywidgetPixelSource {
       if (!content || content.kind !== 'chunk') return;
       const cacheKey = this._reqToKey.get(content.requestId);
       const entry = this._pending.get(content.requestId);
+      const sentMsg = this._reqMsg.get(content.requestId);
+      this._reqMsg.delete(content.requestId);
+
+      if (!content.ok && content.stale && cacheKey) {
+        // The kernel skipped this tile because we moved on. If something still
+        // waits for it (the user stepped onto a plane that was being
+        // prefetched), ask again as a visible tile; otherwise forget it.
+        this._pending.delete(content.requestId);
+        this._reqToKey.delete(content.requestId);
+        const waiters = this._inFlight.get(cacheKey) || [];
+        if (this._client && sentMsg && (entry || waiters.length)) {
+          const requestId = _nextRequestId++;
+          this._reqToKey.set(requestId, cacheKey);
+          if (entry) this._pending.set(requestId, entry);
+          const msg = { ...sentMsg, requestId };
+          this._reqMsg.set(requestId, msg);
+          this._client.send(msg, 0);
+        } else {
+          this._inFlight.delete(cacheKey);
+        }
+        return;
+      }
 
       if (entry) this._pending.delete(content.requestId);
       if (cacheKey) this._reqToKey.delete(content.requestId);
 
-      if (!content.ok) {
-        // Error: reject the original entry; notify dedup waiters.
-        const err = new Error(content.error || 'chunk fetch failed');
+      const fail = (err) => {
+        // Reject the original entry and every dedup waiter.
         if (entry) entry.reject(err);
         if (cacheKey) {
           const waiters = this._inFlight.get(cacheKey);
@@ -113,6 +164,9 @@ export class AnywidgetPixelSource {
             for (const w of waiters) w.reject(err);
           }
         }
+      };
+      if (!content.ok) {
+        fail(new Error(content.error || 'chunk fetch failed'));
         return;
       }
 
@@ -121,33 +175,38 @@ export class AnywidgetPixelSource {
       // independently of the `dtype` this source was constructed with.
       const Ctor = VIV_TO_ARRAY[AnywidgetPixelSource.dtypeFromPython(content.dtype)]
         || VIV_TO_ARRAY[this._dtype] || Uint8Array;
-      const tile = {
-        data: toTypedArray(buffers && buffers[0], Ctor),
-        width: content.w,
-        height: content.h,
+      const finish = (data) => {
+        const tile = { data, width: content.w, height: content.h };
+        if (cacheKey) {
+          this._tileCache.delete(cacheKey);   // re-insert at end (LRU touch)
+          this._tileCache.set(cacheKey, tile);
+          if (this._tileCache.size > this._cacheSize) {
+            this._tileCache.delete(this._tileCache.keys().next().value);
+          }
+          // Resolve all dedup waiters for this key.
+          const waiters = this._inFlight.get(cacheKey);
+          if (waiters) {
+            this._inFlight.delete(cacheKey);
+            for (const w of waiters) w.resolve(tile);
+          }
+        }
+        if (entry) entry.resolve(tile);
       };
 
-      if (cacheKey) {
-        this._tileCache.delete(cacheKey);   // re-insert at end (LRU touch)
-        this._tileCache.set(cacheKey, tile);
-        if (this._tileCache.size > this._cacheSize) {
-          this._tileCache.delete(this._tileCache.keys().next().value);
-        }
-
-        // Resolve all dedup waiters for this key.
-        const waiters = this._inFlight.get(cacheKey);
-        if (waiters) {
-          this._inFlight.delete(cacheKey);
-          for (const w of waiters) w.resolve(tile);
-        }
+      const buf = buffers && buffers[0];
+      if (content.enc === 'zs') {
+        inflateShuffled(buf, Ctor).then((data) => {
+          if (!this._destroyed) finish(data);
+        }, fail);
+      } else {
+        finish(toTypedArray(buf, Ctor));
       }
-
-      if (entry) entry.resolve(tile);
     };
     model.on('msg:custom', this._listener);
   }
 
   destroy() {
+    this._destroyed = true;
     this._model.off('msg:custom', this._listener);
     const destroyErr = new Error('pixel source destroyed');
     destroyErr.name = 'AbortError';
@@ -156,6 +215,8 @@ export class AnywidgetPixelSource {
     }
     this._pending.clear();
     this._reqToKey.clear();
+    this._reqMsg.clear();
+    if (this._client) this._client.destroy();
     for (const waiters of this._inFlight.values()) {
       for (const w of waiters) w.reject(destroyErr);
     }
@@ -172,6 +233,13 @@ export class AnywidgetPixelSource {
   get labels() { return this._labels; }
   get tileSize() { return this._tileSize; }
   get dtype() { return this._dtype; }
+  get level() { return this._level; }
+
+  /** Extent along a named axis; 1 when the source has no such axis. */
+  dim(axis) {
+    const i = this._labels.indexOf(axis);
+    return i < 0 ? 1 : this._shape[i];
+  }
 
   _flush() {
     this._flushTimer = null;
@@ -190,6 +258,8 @@ export class AnywidgetPixelSource {
     const c = selection.c | 0;
     const z = selection.z | 0;
     const key = tileKey(t, c, z, this._level, x | 0, y | 0, this._tileSize);
+    const client = this._client;
+    if (client) client.visible(this, x | 0, y | 0, { t, c, z });
 
     // Cache hit: serve immediately, no Python round-trip.
     const cached = this._tileCache.get(key);
@@ -198,7 +268,43 @@ export class AnywidgetPixelSource {
       this._tileCache.set(key, cached);
       return cached;
     }
+    if (!client) return this._request(key, { x, y, t, c, z, signal });
+    const seq = client.begin();
+    try {
+      return await this._request(key, { x, y, t, c, z, signal });
+    } finally {
+      client.end(seq);
+    }
+  }
 
+  _tileMsg(requestId, { x, y, t, c, z }) {
+    return {
+      requestId, t, c, z, level: this._level, tx: x | 0, ty: y | 0, tileSize: this._tileSize,
+    };
+  }
+
+  /**
+   * Ask the kernel for a tile nobody waits for yet (neighbour-plane prefetch).
+   * The reply lands in the tile cache. Returns false when the tile is already
+   * cached or in flight.
+   */
+  prefetch(x, y, selection) {
+    if (!this._client) return false;
+    const t = selection.t | 0;
+    const c = selection.c | 0;
+    const z = selection.z | 0;
+    const key = tileKey(t, c, z, this._level, x | 0, y | 0, this._tileSize);
+    if (this._tileCache.has(key) || this._inFlight.has(key)) return false;
+    this._inFlight.set(key, []);
+    const requestId = _nextRequestId++;
+    this._reqToKey.set(requestId, key);
+    const msg = this._tileMsg(requestId, { x, y, t, c, z });
+    this._reqMsg.set(requestId, msg);
+    this._client.send(msg, 1);
+    return true;
+  }
+
+  _request(key, { x, y, t, c, z, signal }) {
     // In-flight: join the existing request rather than duplicating it.
     const inFlightWaiters = this._inFlight.get(key);
     if (inFlightWaiters) {
@@ -246,17 +352,13 @@ export class AnywidgetPixelSource {
         resolve: (val) => { if (signal) signal.removeEventListener('abort', onAbort); resolve(val); },
         reject: (err) => { if (signal) signal.removeEventListener('abort', onAbort); reject(err); },
       });
-      this._pendingBatch.push({
-        kind: 'chunk',
-        requestId,
-        t,
-        c,
-        z,
-        level: this._level,
-        tx: x | 0,
-        ty: y | 0,
-        tileSize: this._tileSize,
-      });
+      const msg = this._tileMsg(requestId, { x, y, t, c, z });
+      if (this._client) {
+        this._reqMsg.set(requestId, msg);
+        this._client.send(msg, 0);
+        return;
+      }
+      this._pendingBatch.push({ kind: 'chunk', ...msg });
       if (this._flushTimer === null) {
         this._flushTimer = setTimeout(() => this._flush(), 0);
       }

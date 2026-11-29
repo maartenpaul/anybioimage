@@ -3,6 +3,7 @@
 // One AnywidgetPixelSource per pyramid level; Viv's MultiscaleImageLayer reads
 // tileSize/dtype from level 0 and calls getTile on whichever level it selects.
 import { AnywidgetPixelSource } from './anywidget-source.js';
+import { BridgeClient } from './bridge-client.js';
 
 const DEFAULT_TILE = 512;
 // Total JS-side tile budget shared by all levels of one image (tiles, not bytes;
@@ -34,7 +35,10 @@ export function openBridge(model, zarrSource) {
   const dtype = AnywidgetPixelSource.dtypeFromPython(zarrSource?.dtype);
   const tileSize = pickTileSize(levels[0]?.chunks, labels);
   const cacheSize = cacheSizePerLevel(levels.length);
+  // One client for the whole pyramid: batching, step tracking and neighbour
+  // prefetch must see the requests of every level.
+  const client = new BridgeClient(model);
   return levels.map((lvl, level) => new AnywidgetPixelSource(model, {
-    shape: lvl.shape, dtype, tileSize, level, labels, cacheSize,
+    shape: lvl.shape, dtype, tileSize, level, labels, cacheSize, client,
   }));
 }

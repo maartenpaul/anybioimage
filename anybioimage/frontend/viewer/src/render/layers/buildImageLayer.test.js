@@ -31,6 +31,28 @@ describe('buildImageLayerProps', () => {
     expect(props.channelsVisible).toEqual([true, true]);
   });
 
+  it('keeps the same selections array when only contrast or colour changes', () => {
+    const sources = [{ labels: ['t', 'c', 'z', 'y', 'x'] }];
+    const chans = [{ index: 0, visible: true, color: '#ff0000', min: 0, max: 1 },
+      { index: 1, visible: true, color: '#00ff00', min: 0, max: 1 }];
+    const a = buildImageLayerProps({ sources, channels: chans, currentT: 2, currentZ: 1 });
+    const b = buildImageLayerProps({
+      sources, channels: [{ ...chans[0], max: 0.5, color: '#0000ff' }, chans[1]], currentT: 2, currentZ: 1,
+    });
+    expect(b.selections).toBe(a.selections);
+    expect(b.contrastLimits).not.toEqual(a.contrastLimits);
+    const c = buildImageLayerProps({ sources, channels: chans, currentT: 3, currentZ: 1 });
+    expect(c.selections).not.toBe(a.selections);
+    const d = buildImageLayerProps({
+      sources, channels: [{ ...chans[0], visible: false }, chans[1]], currentT: 3, currentZ: 1,
+    });
+    expect(d.selections).toEqual([{ c: 1, t: 3, z: 1 }]);
+    const other = buildImageLayerProps({
+      sources: [{ labels: ['t', 'c', 'z', 'y', 'x'] }], channels: chans, currentT: 3, currentZ: 1,
+    });
+    expect(other.selections).not.toBe(c.selections);
+  });
+
   it('single mode keeps only the active channel', () => {
     const props = buildImageLayerProps({
       sources, channels, currentT: 0, currentZ: 0, displayMode: 'single', activeChannel: 2,

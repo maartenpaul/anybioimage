@@ -5,6 +5,20 @@ import { trace } from '../../util/perf.js';
 // on every channel-setting change.
 const ADDITIVE_COLORMAP_EXT = new AdditiveColormapExtension();
 
+// Last `selections` built per loader. Viv reloads every tile whenever the
+// `selections` array changes identity, so a contrast or colour tweak must hand
+// back the same array as long as channels, T and Z are unchanged.
+const _selectionMemo = new WeakMap();
+
+function memoSelections(sources, selections) {
+  if (!sources || typeof sources !== 'object') return selections;
+  const key = JSON.stringify(selections);
+  const prev = _selectionMemo.get(sources);
+  if (prev && prev.key === key) return prev.selections;
+  _selectionMemo.set(sources, { key, selections });
+  return selections;
+}
+
 function hexToRgb(hex) {
   const clean = (hex || '#ffffff').replace('#', '');
   const n = parseInt(clean, 16);
@@ -47,12 +61,12 @@ function _build({
   const sourceLabels = sources?.[0]?.labels ?? ['t', 'c', 'z', 'y', 'x'];
   const hasT = sourceLabels.includes('t');
   const hasZ = sourceLabels.includes('z');
-  const selections = clipped.map((ch) => {
+  const selections = memoSelections(sources, clipped.map((ch) => {
     const sel = { c: ch.index };
     if (hasT) sel.t = currentT;
     if (hasZ) sel.z = currentZ;
     return sel;
-  });
+  }));
   const colors = clipped.map((ch) => hexToRgb(ch.color));
   const contrastLimits = clipped.map(contrastFor);
   const channelsVisible = clipped.map(() => true);
