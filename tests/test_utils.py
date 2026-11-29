@@ -457,3 +457,77 @@ class TestBioImageViewer:
         assert hasattr(viewer, "rois_df")
         assert hasattr(viewer, "polygons_df")
         assert hasattr(viewer, "points_df")
+
+
+def _labels_to_rgba_reference(labels, contours_only=False, contour_width=1):
+    """The original per-label implementation, kept as the reference for colours and bands."""
+    rgba = np.zeros((*labels.shape[:2], 4), dtype=np.uint8)
+    for label in np.unique(labels):
+        if label == 0:
+            continue
+        seed = int(label) * 2654435761
+        color = ((seed >> 16) & 0xFF, (seed >> 8) & 0xFF, seed & 0xFF, 255)
+        mask = labels == label
+        if contours_only:
+            from scipy import ndimage
+            mask = ndimage.binary_dilation(mask, iterations=contour_width) & ~ndimage.binary_erosion(mask, iterations=1)
+        rgba[mask] = color
+    return rgba
+
+
+class TestLabelsToRgbaFast:
+    def _blobs(self, dtype=np.uint16):
+        rng = np.random.default_rng(3)
+        labels = np.zeros((120, 160), dtype)
+        yy, xx = np.mgrid[0:120, 0:160]
+        for k, (cy, cx) in enumerate([(20, 20), (20, 80), (60, 130), (95, 40), (100, 100)]):
+            labels[(yy - cy) ** 2 + (xx - cx) ** 2 < int(rng.integers(8, 14)) ** 2] = (k + 1) * 37
+        return labels
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int32, np.int64, np.uint32])
+    def test_filled_matches_reference(self, dtype):
+        labels = (self._blobs() % 250).astype(dtype)
+        np.testing.assert_array_equal(labels_to_rgba(labels), _labels_to_rgba_reference(labels))
+
+    def test_touching_and_random_labels_match_reference(self):
+        labels = np.random.default_rng(0).integers(0, 50, (64, 64)).astype(np.uint16)
+        np.testing.assert_array_equal(labels_to_rgba(labels), _labels_to_rgba_reference(labels))
+
+    def test_huge_and_negative_label_values_match_reference(self):
+        labels = np.zeros((16, 16), np.int64)
+        labels[2:6, 2:6] = 5_000_000_000
+        labels[8:12, 8:12] = -7
+        labels[12:, :4] = 3
+        np.testing.assert_array_equal(labels_to_rgba(labels), _labels_to_rgba_reference(labels))
+
+    @pytest.mark.parametrize("width", [1, 2, 3])
+    def test_contours_of_separate_objects_match_reference(self, width):
+        pytest.importorskip("scipy")
+        labels = self._blobs()
+        np.testing.assert_array_equal(
+            labels_to_rgba(labels, contours_only=True, contour_width=width),
+            _labels_to_rgba_reference(labels, contours_only=True, contour_width=width))
+
+    def test_contours_between_touching_objects_are_drawn(self):
+        labels = np.zeros((20, 20), np.uint16)
+        labels[5:15, 2:10] = 1
+        labels[5:15, 10:18] = 2
+        rgba = labels_to_rgba(labels, contours_only=True)
+        assert rgba[10, 9, 3] == 255 and rgba[10, 10, 3] == 255      # both sides of the shared border
+        assert rgba[10, 5, 3] == 0 and rgba[10, 14, 3] == 0          # interiors stay clear
+
+    def test_contours_do_not_need_scipy(self, monkeypatch):
+        import sys
+        monkeypatch.setitem(sys.modules, "scipy", None)
+        labels = self._blobs()
+        assert labels_to_rgba(labels, contours_only=True)[..., 3].any()
+
+    def test_large_plane_is_fast(self):
+        import time
+        labels = np.zeros((1536, 2048), np.uint16)
+        for k in range(200):
+            y, x = (k * 97) % 1500, (k * 211) % 2000
+            labels[y:y + 30, x:x + 30] = k + 1
+        t0 = time.perf_counter()
+        labels_to_rgba(labels)
+        assert time.perf_counter() - t0 < 0.5      # the per-label loop took several seconds here
