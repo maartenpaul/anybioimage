@@ -135,4 +135,36 @@ Histogram, auto-contrast and SAM input read planes from the bridged source (`_br
 
 ## Results
 
-(filled in by Task 6)
+Verified 2026-11-29 in headless Chromium with real mouse and keyboard events, marimo 0.23.8,
+on a numpy 5T x 2C x 3Z x 1536 x 2048 image with a T-stack label mask.
+
+| Check | Result |
+|---|---|
+| Widget height | 560 px, no inner scroll; collapsed panel 38 px |
+| Rectangle by drag; drag under 5 px | 1 added in `rois_df`; none added |
+| Polygon closed on first vertex; closed by double-click | each adds 1 to `polygons_df` |
+| Points | 2 clicks, 2 in `points_df` |
+| Select + Delete; Escape during a polygon | rectangle removed; nothing added |
+| Tools follow the layer | drawing tools only with Shapes active; choosing a channel sets `tool_mode` to pan |
+| Channel eye, min, max | each changes the picture; Auto writes new limits; histogram drawn |
+| Mask eye, opacity, one colour | each changes the picture |
+| T and Z sliders, play | picture and mask follow; play advances T |
+| Wheel zoom, Fit, cursor position | 31% -> 61% -> 31%; position in image pixels |
+| Empty viewer; three viewers on one page | "No image" message; key press changes the tool of the focused viewer only |
+| Browser console | no errors |
+
+Stepping benchmark (`tools/perf/run.sh`, reference array, one run): step 70 / 303 ms, revisit
+68, jump 200 / 400, frame gap 41, scrub settles in 40 ms and lands right. Faster than phase 1
+with the old UI (151 / 78 / 518) because the new sliders write at once instead of debouncing.
+JupyterLab 4.6.6: T and Z steps about 70 ms, no console errors.
+
+Found on the way and fixed: with a mask stack a T step took about 2 s, because
+`labels_to_rgba` spent 0.7 s per plane on the kernel thread before any image tile was served.
+Now 37 ms; in the browser the image follows in about 100 ms and the mask in about 450 ms.
+
+Not verified: SAM with a real model (PyTorch not installed here; the image handed to SAM is
+unit-tested), "Outlines only" in the timed run (it changed the picture in the screenshot run),
+mask download, HCS plates and scenes in the new shell, cell re-run cleanup, touch input,
+Firefox / Safari, "url" mode in the new shell.
+
+Screenshots: `docs/superpowers/plans/2026-11-29-gpu-shell-screens/` in the main checkout.

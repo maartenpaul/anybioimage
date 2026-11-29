@@ -112,7 +112,7 @@ The main widget class with these capabilities:
 thread, a plain daemon thread otherwise — and spawns them lazily from `_on_bridge_msg` (the kernel
 thread). Any future background thread that must reach the frontend needs the same treatment.
 
-Masks, annotation tools, SAM, histogram and auto-contrast do not work on Viv-rendered images yet (planned: `docs/superpowers/specs/2026-11-29-one-gpu-viewer-design.md`, phase 2). `set_image(..., storage_options=...)` / `set_plate(..., storage_options=...)` pass fsspec options (credentials, `anon`) for remote stores; `pip install anybioimage[remote]` adds s3fs + gcsfs.
+Masks, annotation tools, SAM, histogram and auto-contrast work on Viv-rendered images (bridge mode; in `"url"` mode the kernel has no pixels, so histogram, Auto and SAM do nothing there). The kernel reads planes for them with `_bridge_plane(t, c, z, max_side=None)`. `set_image(..., storage_options=...)` / `set_plate(..., storage_options=...)` pass fsspec options (credentials, `anon`) for remote stores; `pip install anybioimage[remote]` adds s3fs + gcsfs.
 
 **NGFF metadata** lives in one module, `anybioimage/ngff.py` (lenient v0.4 top-level / v0.5+ `ome` block parsing, `open_image → NgffImage`, plate helpers, kernel-side http probe). Spec changes go there; per-version store fixtures are in `tests/conftest.py`.
 
@@ -124,8 +124,13 @@ Masks, annotation tools, SAM, histogram and auto-contrast do not work on Viv-ren
 
 **Architecture:**
 - Canvas2D UI lives in `anybioimage/frontend/viewer/src/canvas2d-chrome.js` and is served raw by `backends/canvas2d.py` — no build step needed.
-- The viv bundle (`anybioimage/frontend/viewer/dist/viewer-bundle.js`) is built from `src/entry.js` via esbuild; it compiles the chrome IN and overlays a Viv/deck.gl WebGL2 canvas inside `.canvas-wrapper`.
-- **Any edit to `canvas2d-chrome.js` or `src/**` requires rebuilding the bundle:**
+- The viv bundle (`anybioimage/frontend/viewer/dist/viewer-bundle.js`) is built from `src/entry.js` via esbuild. It is a React shell in `src/shell/` and does not contain `canvas2d-chrome.js`:
+  - `Viewer.jsx` (layout, state, keyboard, pointer-to-tool logic), `Canvas.jsx` (deck.gl: Viv image + overlay layers), `LayerPanel.jsx`, `Toolbar.jsx`, `DimBar.jsx`, `styles.js` (all CSS, `abi-` prefix, injected by the shell because marimo uses a shadow root).
+  - Pure, unit-tested modules: `geometry.js` (screen <-> image pixels from deck's orthographic view state), `tools.js` (shape rules, hit-testing, ids), `overlays.js` (deck layers for shapes and masks), `format.js`.
+  - Layout: layer list on the left (Shapes, masks, channels), controls of the active layer below it; drawing tools only when Shapes is active. Height = `viewer_height` trait (560).
+  - Kept for the test harness: `input.dim-slider`, `button.play-btn`, `.dim-value`, and a `Zoom: N%` status text.
+  - Masks are one `BitmapLayer` per mask from the per-plane RGBA PNG in `_masks_data` (nearest filtering).
+- **Any edit to `src/**` requires rebuilding the bundle:**
   ```bash
   cd anybioimage/frontend/viewer && npm install && npm run build
   ```

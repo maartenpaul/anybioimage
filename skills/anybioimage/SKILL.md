@@ -144,10 +144,11 @@ viewer.enable_sam("mobile_sam")   # or "sam_b", "sam_l", "fast_sam"; downloads o
 viewer.clear_sam_masks(); viewer.disable_sam()
 ```
 
-## Large or remote OME-Zarr: the Viv backend
+## The Viv backend (WebGL): large data, fast stepping, layers on the left
 
 ```python
 viewer = BioImageViewer(render_backend="viv")              # WebGL (Viv / deck.gl)
+viewer.set_image(array)                                    # numpy and BioImage work too, without copying
 viewer.set_image("https://host/data.ome.zarr")             # browser fetches chunks: zarr v2 only, server needs CORS
 viewer.set_image("/data/big.ome.zarr")                     # local: kernel serves chunks, v2 + v3   [zarr]
 viewer.set_image("s3://bucket/x.ome.zarr",
@@ -155,10 +156,16 @@ viewer.set_image("s3://bucket/x.ome.zarr",
 viewer.set_plate("https://host/plate.zarr")                # HCS: Well / FOV dropdowns
 ```
 
-- Inactive on Viv-rendered images (alpha): masks, annotation tools, SAM, brightness /
-  contrast, histograms. Contrast is set per channel (min / max) in the layers panel.
-  Use the default backend when the user needs those.
-- Non-zarr input on a viv viewer falls back to the default renderer automatically.
+- Same Python API as the default backend: `add_mask`, `rois_df` / `polygons_df` /
+  `points_df`, `set_channel`, `enable_sam` all work on Viv-rendered images.
+- The widget has its own layout: a layer list on the left (Shapes, each mask, each
+  channel); clicking a layer shows its controls. Drawing tools appear when the Shapes
+  layer is active (keys R, G, O, V; P pans). It is 560 px tall so it fits a marimo cell;
+  change with `BioImageViewer(render_backend="viv", viewer_height=720)`.
+- Not available on Viv: global brightness / contrast (use per-channel min / max) and
+  `use_jpeg_tiles`. At most 6 channels are drawn at once.
+- Remote `http(s)` stores: histogram, Auto contrast and SAM need the kernel to read
+  pixels, which it does not for browser-fetched stores.
 - An unreachable host raises `ConnectionError` naming the URL.
 
 ## What to expect (default backend, 2048x2048 planes)
@@ -178,7 +185,7 @@ viewer.set_plate("https://host/plate.zarr")                # HCS: Well / FOV dro
 | Z-stack shows no Z slider, or T and Z swapped | 4D read as CZYX | build TCZYX: `stack[:, None]` for (T, Z, Y, X) |
 | Table of drawn shapes never updates (marimo) | cell reads `viewer.rois_df` | read `widget.value["_rois_data"]` |
 | `ValueError` from `add_mask` with a stack | stack length matches neither T nor Z, or T == Z | check shapes; pass `dims="TYX"` / `"ZYX"` |
-| Masks / drawing tools do nothing | Viv backend | drop `render_backend="viv"` for annotation work |
+| Drawing tools missing on the Viv backend | a channel or mask layer is active | click the Shapes layer, or press R / G / O |
 | `ImportError ... anybioimage[zarr]` | zarr extra missing | `pip install "anybioimage[zarr]"` |
 | Channel colour change has no effect | dicts in `viewer._channel_settings` edited in place | use `viewer.set_channel(i, color=...)` |
 | marimo shows nothing | viewer not wrapped | `mo.ui.anywidget(viewer)` as the cell output |
