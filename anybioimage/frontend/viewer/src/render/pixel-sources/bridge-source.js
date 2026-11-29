@@ -37,7 +37,7 @@ export function openBridge(model, zarrSource) {
   const cacheSize = cacheSizePerLevel(levels.length);
   // One client for the whole pyramid: batching, step tracking and neighbour
   // prefetch must see the requests of every level.
-  const client = new BridgeClient(model);
+  const client = new BridgeClient(model, { gen: zarrSource?.gen });
   return levels.map((lvl, level) => new AnywidgetPixelSource(model, {
     shape: lvl.shape, dtype, tileSize, level, labels, cacheSize, client,
   }));

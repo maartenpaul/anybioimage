@@ -103,7 +103,7 @@ The main widget class with these capabilities:
 - `"bridge"` — local paths (`str`/`Path`), `file://`, `s3://`, `gs://` and `zarr.Group` inputs: the kernel opens the store with zarr-python 3 (v2 + v3, NGFF v0.4/v0.5) and serves per-level tiles over `model.send` (`anybioimage/mixins/zarr_bridge.py` ↔ `src/render/pixel-sources/anywidget-source.js` + `bridge-source.js`). Reads whole zarr chunk blocks once and caches every tile they contain in a byte-budgeted LRU (`viewer.bridge_cache_bytes`, default 256 MB); sibling requests for one block are de-duplicated in flight. No full-plane loads, no RAM cap.
   The same bridge serves numpy arrays (`chunk_source.ArraySource`: zero-copy, strided pyramid levels) and bioio images (`ArraySource` when they fit 2 GB, else `chunk_source.LazyPlaneSource`: one level per native resolution level, whole planes in a 256 MB LRU). Anything with `axes`, `dtype`, `omero_channels`, `size(axis)` and `levels[i].shape/.chunks/.dtype/[slices]` can be attached with `_attach_bridge`.
 - Bridge requests: the browser's `BridgeClient` (`src/render/pixel-sources/bridge-client.js`) sends every tile of one tick as one `{kind:"chunks", client, seq, priority, deflate, tiles}` message. `seq` counts T/Z steps; the kernel answers queued tiles of older steps `{stale:true}` without reading them. After the visible tiles of a step arrive, the client prefetches the same tiles of the neighbouring planes on the axis last moved (priority 1, served after visible work). Replies are byte-shuffled + zlib level 1 (`enc:"zs"`) when the browser has `DecompressionStream`: marimo carries buffers as base64 in JSON over a deflating websocket at roughly 90 ms per 0.5 MB, so bytes are the cost.
-- Measuring: `tools/perf/` (README there). Reference numbers (marimo, numpy 6T x 2C x 4Z x 2048² uint16, fit-to-screen): step about 100 ms, revisit about 90 ms, jump to a never-fetched plane about 650 ms, no frame gap over 60 ms.
+- Measuring: `tools/perf/` (README there). Reference numbers (marimo, numpy 6T x 2C x 4Z x 2048² uint16, fit-to-screen): step 100 to 150 ms, revisit about 80 ms, jump to a never-fetched plane 500 to 650 ms, no frame gap over 60 ms.
 
 **marimo threading gotcha:** marimo's runtime context is a `threading.local`, so a widget
 `self.send()` from a plain worker thread is silently dropped (`MarimoComm._broadcast` swallows
@@ -118,7 +118,7 @@ Masks, annotation tools, SAM, histogram and auto-contrast do not work on Viv-ren
 
 **Traitlets added for the viv backend:**
 - `_render_backend` (`Unicode`, synced) — `"canvas2d"` or `"viv"`
-- `_zarr_source` (`Dict`, synced) — `{mode:"url", url, headers}` or `{mode:"bridge", levels:[{shape,chunks}], labels, dtype}`; set by `_set_zarr_url()` / `_attach_bridge()`; on the viv backend every `set_image` call sets it
+- `_zarr_source` (`Dict`, synced) — `{mode:"url", url, headers}` or `{mode:"bridge", gen, levels:[{shape,chunks}], labels, dtype}` (`gen` changes on every attach, so two images of the same shape still trigger a reload); set by `_set_zarr_url()` / `_attach_bridge()`; on the viv backend every `set_image` call sets it
 - `_render_ready` (`Bool`, synced) — flips `True` when Viv has rendered the first frame; re-armed `False` on each new zarr source
 - `bridge_cache_bytes` (`Int`, not synced) — byte budget of the kernel tile cache
 

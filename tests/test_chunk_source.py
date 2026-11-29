@@ -69,9 +69,16 @@ def test_sample_channel_ranges_percentile_window():
     assert r[1][:2] == (500.0, 500.0)
 
 
-def test_sample_channel_ranges_too_big_returns_empty():
+def test_sample_channel_ranges_too_big_returns_empty_for_chunked_stores():
     from anybioimage.chunk_source import sample_channel_ranges
-    assert sample_channel_ranges(ArraySource(np.zeros((1, 1, 1, 64, 64), np.uint8)), max_pixels=10) == []
+
+    class Store:                      # like a zarr store: a strided read still decodes every chunk
+        axes = ["t", "c", "z", "y", "x"]
+        levels = [np.zeros((1, 1, 1, 64, 64), np.uint8)]
+
+    assert sample_channel_ranges(Store(), max_pixels=10) == []
+    # An in-RAM array is read every n-th pixel instead.
+    assert len(sample_channel_ranges(ArraySource(np.zeros((1, 1, 1, 64, 64), np.uint8)), max_pixels=10)) == 1
 
 
 def test_sample_channel_ranges_ignores_nan():

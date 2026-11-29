@@ -660,3 +660,34 @@ def test_compressed_cache_hit_is_answered_without_queueing(viv):
     assert _by_id(viv)[2]["enc"] == "zs"            # sent synchronously from the handler
     assert viv._sent[1][1][0] == viv._sent[0][1][0]
     arr.gate.set()
+
+
+# --- generation guards (branch review) ------------------------------------------
+
+
+def test_queued_request_for_previous_image_gets_no_new_pixels(viv):
+    img, arr = _blocking_source()
+    viv._bridge_workers.shutdown()
+    viv._bridge_workers = zb._BridgeWorkers(1)
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(1)]}, [])
+    assert arr.entered.wait(5.0)                      # the only worker is parked
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(2, tx=1)]}, [])
+    viv.set_image(np.full((1, 1, 1, 64, 64), 7, np.uint16))     # swap while request 2 is queued
+    arr.gate.set()
+    _wait_sent(viv, 2)
+    late = _by_id(viv)[2]
+    assert not late["ok"] and not late.get("stale")
+
+
+def test_batch_from_a_previous_generation_is_refused(viv):
+    viv.set_image(np.zeros((1, 1, 1, 64, 64), np.uint16))
+    old = viv._zarr_source["gen"]
+    viv.set_image(np.ones((1, 1, 1, 64, 64), np.uint16))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "gen": old,
+                            "tiles": [_tile(1)]}, [])
+    viv._handle_custom_msg({"kind": "chunks", "client": "b", "seq": 1, "priority": 0,
+                            "gen": viv._zarr_source["gen"], "tiles": [_tile(2)]}, [])
+    _wait_sent(viv, 2)
+    replies = _by_id(viv)
+    assert not replies[1]["ok"] and replies[2]["ok"]

@@ -125,7 +125,7 @@ def _channel_settings_from_omero(ome: dict, dim_c: int, dtype=None) -> list[dict
         # Normalize against the same data range stored in the dict, so the
         # frontend's reconstruction data_min + v*(data_max-data_min) lands on
         # the OMERO start/end intensities exactly.
-        span = max(data_max - data_min, 1.0)
+        span = (data_max - data_min) if data_max > data_min else 1.0
         vmin = max(0.0, (start - data_min) / span)
         vmax = min(1.0, (end - data_min) / span)
         color_hex = src.get("color")

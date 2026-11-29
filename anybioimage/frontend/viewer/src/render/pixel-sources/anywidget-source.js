@@ -128,6 +128,9 @@ export class AnywidgetPixelSource {
       if (!content || content.kind !== 'chunk') return;
       const cacheKey = this._reqToKey.get(content.requestId);
       const entry = this._pending.get(content.requestId);
+      // Every level of the pyramid hears every reply; only the level that
+      // asked may act on it (and pay for inflating it).
+      if (cacheKey === undefined && !entry) return;
       const sentMsg = this._reqMsg.get(content.requestId);
       this._reqMsg.delete(content.requestId);
 
@@ -196,7 +199,10 @@ export class AnywidgetPixelSource {
       const buf = buffers && buffers[0];
       if (content.enc === 'zs') {
         inflateShuffled(buf, Ctor).then((data) => {
-          if (!this._destroyed) finish(data);
+          if (!this._destroyed) { finish(data); return; }
+          const e = new Error('pixel source destroyed');
+          e.name = 'AbortError';
+          fail(e);
         }, fail);
       } else {
         finish(toTypedArray(buf, Ctor));
@@ -234,6 +240,7 @@ export class AnywidgetPixelSource {
   get tileSize() { return this._tileSize; }
   get dtype() { return this._dtype; }
   get level() { return this._level; }
+  get cacheSize() { return this._cacheSize; }
 
   /** Extent along a named axis; 1 when the source has no such axis. */
   dim(axis) {

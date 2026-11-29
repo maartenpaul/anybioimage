@@ -292,13 +292,20 @@ Measured 2026-11-29, headless Chromium, marimo 0.23.8 (`marimo run`), one run pe
 | canvas2d on the reference array, same branch | 212 / 7636, 2 stuck planes | 46 | (thumbnail only) | 1194 | yes |
 | JupyterLab 4.6.6, final, uint16 2048 (older driver, T and Z passes only) | 121 / 577 | 117 | not measured | 75 | not measured |
 
+After the branch review fixes (same day, one more run of the reference case): step 151 / 535,
+revisit 78, jump 518 / 564, frame gap 56, scrub lands right. The jump now meets its target on
+uint16; the gain comes from each pyramid level no longer inflating tiles that belong to another
+level. Step medians of 104 and 151 are two single runs of the same case, so read them as
+"100 to 150". float32 was not re-measured.
+
 No browser console errors in any run. `examples/image.tif` (one plane, 1040 x 1408 uint8) is
 covered by a unit test that serves a tile through the bridge; with one plane there is nothing
 to step.
 
 Against the targets: stepping (<= 400 median, <= 1000 max), revisit (<= 150), frame gap (<= 150)
-and scrub are met in every case. **Jump (<= 600 median) is met for uint8 and for 4096 px, missed
-for uint16 2048 (650) and float32 2048 (882).**
+and scrub are met in every case. **Jump (<= 600 median): met for uint8, for 4096 px and, after
+the review fixes, for uint16 2048 (518); float32 2048 measured 882 before those fixes and was
+not re-measured.**
 
 Where the jump time goes (traced once, uint16 2048, before compression): the request reaches
 the kernel 105 ms after the slider moves, the kernel answers all 8 tiles within 15 ms, and

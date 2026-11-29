@@ -53,6 +53,16 @@ describe('buildImageLayerProps', () => {
     expect(other.selections).not.toBe(c.selections);
   });
 
+  it('maps a float channel with a range under 1 to its real limits', () => {
+    const props = buildImageLayerProps({
+      sources: [{ labels: ['t', 'c', 'z', 'y', 'x'] }],
+      channels: [{ index: 0, visible: true, color: '#ffffff', data_min: 0, data_max: 0.3, min: 0, max: 1 }],
+      currentT: 0, currentZ: 0,
+    });
+    expect(props.contrastLimits[0][0]).toBeCloseTo(0);
+    expect(props.contrastLimits[0][1]).toBeCloseTo(0.3);
+  });
+
   it('single mode keeps only the active channel', () => {
     const props = buildImageLayerProps({
       sources, channels, currentT: 0, currentZ: 0, displayMode: 'single', activeChannel: 2,

@@ -358,13 +358,8 @@ class ZarrBridgeMixin:
         if out_dtype != img.dtype:
             logger.warning("dtype %s not GPU-uploadable; serving as float32", img.dtype)
 
-        if getattr(self, "_precompute_event", None) is not None:
-            self._precompute_event.set()
-        self._precompute_future = None
-        self._full_array = None
-        self._bioimage = None
-        self._swap_bridge_image(img, out_dtype)
-
+        # Everything that reads from ``img`` happens before the swap, so a
+        # source that fails here leaves the previous image fully in place.
         dim_c = img.size("c")
         channels = _channel_settings_from_omero({"omero": {"channels": img.omero_channels}}, dim_c, out_dtype)
         if not img.omero_channels:
@@ -377,6 +372,13 @@ class ZarrBridgeMixin:
                         ch["min"], ch["max"] = 0.0, 1.0
         for ch, name in zip(channels, getattr(img, "channel_names", None) or []):
             ch["name"] = name
+
+        if getattr(self, "_precompute_event", None) is not None:
+            self._precompute_event.set()
+        self._precompute_future = None
+        self._full_array = None
+        self._bioimage = None
+        self._swap_bridge_image(img, out_dtype)
 
         with self.hold_trait_notifications():
             self.dim_t = img.size("t")
@@ -391,6 +393,10 @@ class ZarrBridgeMixin:
             self._render_ready = False
         self._zarr_source = {
             "mode": "bridge",
+            # Distinguishes two images of the same shape and dtype: without it
+            # the dict would be equal, no change would fire, and the browser
+            # would keep serving the previous image from its tile cache.
+            "gen": self._bridge_gen,
             "levels": [{"shape": [int(s) for s in a.shape], "chunks": [int(k) for k in a.chunks]}
                        for a in img.levels],
             "labels": list(img.axes),
@@ -441,13 +447,15 @@ class ZarrBridgeMixin:
             return
         with self._bridge_inflight_lock:
             img, gen, dtype = self._bridge_image, self._bridge_gen, self._bridge_dtype
+            if content.get("gen") is not None and int(content["gen"]) != gen:
+                img = None      # sent by the sources of an image we already replaced
             if client is not None and seq > self._bridge_client_seq.get(client, 0):
                 self._bridge_client_seq[client] = seq
         order = (priority, -next(self._bridge_batch))
         for req in tiles:
             rid = req.get("requestId")
             if img is None:
-                self._send_chunk_error(rid, "no bridged image attached")
+                self._send_chunk_error(rid, "no bridged image attached, or image replaced")
                 continue
             # Tiles already in the cache in the wanted form cost nothing:
             # answer them right here instead of queueing.
@@ -459,7 +467,7 @@ class ZarrBridgeMixin:
                 self._send_chunk(rid, gen, self._tile_key(req), hit, dtype, deflate)
                 continue
             self._bridge_workers.submit(
-                functools.partial(self._serve_chunk, req, client, seq, deflate), order=order)
+                functools.partial(self._serve_chunk, req, client, seq, deflate, gen), order=order)
 
     @staticmethod
     def _tile_key(req: dict) -> tuple:
@@ -495,7 +503,7 @@ class ZarrBridgeMixin:
             self.send({"kind": "chunk", "requestId": rid, "ok": False, "error": error})
 
     def _serve_chunk(self, req: dict, client: str | None = None, seq: int = 0,
-                     deflate: bool = False) -> None:
+                     deflate: bool = False, expect_gen: int | None = None) -> None:
         rid = req.get("requestId")
         try:
             with self._bridge_inflight_lock:
@@ -503,6 +511,10 @@ class ZarrBridgeMixin:
                 stale = client is not None and seq < self._bridge_client_seq.get(client, 0)
             if img is None:
                 raise RuntimeError("no bridged image attached")
+            if expect_gen is not None and expect_gen != gen:
+                # Queued for the image that was current when it arrived; the
+                # asker must not get the new image's pixels under its old key.
+                raise RuntimeError("image replaced")
             key = self._tile_key(req)
             if stale and self._bridge_cache.get((gen,) + key) is None:
                 with self._bridge_send_lock:

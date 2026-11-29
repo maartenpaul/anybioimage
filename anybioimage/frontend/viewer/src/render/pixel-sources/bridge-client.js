@@ -20,8 +20,10 @@ const PREFETCH_DELAY_MS = 20;
 let _clientCount = 0;
 
 export class BridgeClient {
-  constructor(model) {
+  /** `gen` is the kernel's image generation (`_zarr_source.gen`), echoed in every batch. */
+  constructor(model, { gen } = {}) {
     this._model = model;
+    this._gen = gen;
     this.id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${++_clientCount}`;
     this.seq = 0;
     this._pos = null;            // {t, z} of the current step
@@ -51,7 +53,10 @@ export class BridgeClient {
       this._stepTiles.clear();
       this._outstanding = 0;
     }
-    this._stepTiles.set(`${source.level}:${c}:${x}:${y}`, { source, x, y, c });
+    // Re-insert so the map stays ordered oldest to newest: prefetch keeps the newest.
+    const tileId = `${source.level}:${c}:${x}:${y}`;
+    this._stepTiles.delete(tileId);
+    this._stepTiles.set(tileId, { source, x, y, c });
     this._schedulePrefetch();
   }
 
@@ -82,9 +87,9 @@ export class BridgeClient {
     for (let priority = 0; priority < 2; priority++) {
       const tiles = this._queues[priority].splice(0);
       if (!tiles.length) continue;
-      this._model.send({
-        kind: 'chunks', client: this.id, seq: this.seq, priority, deflate: CAN_INFLATE, tiles,
-      });
+      const msg = { kind: 'chunks', client: this.id, seq: this.seq, priority, deflate: CAN_INFLATE, tiles };
+      if (this._gen !== undefined) msg.gen = this._gen;
+      this._model.send(msg);
     }
   }
 
@@ -103,8 +108,19 @@ export class BridgeClient {
   _prefetch() {
     if (this._destroyed || this._outstanding > 0 || !this._pos) return;
     const { t, z } = this._pos;
+    // Panning and zooming on one plane piles up every tile seen. Prefetch only
+    // the newest ones, and only as many per level as its tile cache can hold
+    // for both neighbour planes next to the visible tiles; more would evict
+    // the tiles we just fetched.
+    const perSource = new Map();
+    for (const tile of [...this._stepTiles.values()].reverse()) {
+      const list = perSource.get(tile.source) || [];
+      if (list.length < Math.max(1, Math.floor(tile.source.cacheSize / 3))) list.push(tile);
+      perSource.set(tile.source, list);
+    }
+    const tiles = [...perSource.values()].flatMap((list) => list.reverse());
     for (const delta of [this._dir, -this._dir]) {
-      for (const { source, x, y, c } of this._stepTiles.values()) {
+      for (const { source, x, y, c } of tiles) {
         const axis = this._axis || (source.dim('t') > 1 ? 't' : 'z');
         const sel = { t, c, z };
         sel[axis] += delta;

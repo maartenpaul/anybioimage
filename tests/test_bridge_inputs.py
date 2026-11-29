@@ -162,3 +162,68 @@ def test_real_tiff_via_bioio_on_viv(viv):
     viv._serve_chunk({"requestId": 1, "level": 0, "t": 0, "c": 0, "z": 0, "tx": 0, "ty": 0, "tileSize": 512})
     content, buffers = viv._sent[-1]
     assert content["ok"] and len(buffers[0]) == content["w"] * content["h"] * np.dtype(content["dtype"]).itemsize
+
+
+# --- findings from the branch review ------------------------------------------
+
+
+def test_same_shape_image_changes_zarr_source(viv):
+    seen = []
+    viv.observe(lambda ch: seen.append(ch["new"]), names=["_zarr_source"])
+    viv.set_image(np.zeros((1, 1, 1, 64, 64), np.uint16))
+    viv.set_image(np.ones((1, 1, 1, 64, 64), np.uint16))
+    assert len(seen) == 2 and seen[0] != seen[1]          # the frontend must drop its tile caches
+    assert seen[1]["gen"] == viv._bridge_gen
+
+
+def test_bool_and_complex_arrays_on_viv(viv):
+    mask = np.zeros((64, 64), bool)
+    mask[:8] = True
+    viv.set_image(mask)
+    assert viv._zarr_source["dtype"] == "uint8"
+    assert (viv._channel_settings[0]["data_min"], viv._channel_settings[0]["data_max"]) == (0.0, 1.0)
+    viv.set_image(np.full((64, 64), 3 + 4j))
+    assert viv._zarr_source["dtype"] == "float32"
+    viv._serve_chunk({"requestId": 1, "level": 0, "tx": 0, "ty": 0, "tileSize": 512})
+    content, buffers = viv._sent[-1]
+    assert content["ok"] and set(np.frombuffer(buffers[0], "float32")) == {5.0}
+
+
+def test_failed_attach_keeps_the_previous_image(viv):
+    viv.set_image(np.zeros((1, 1, 1, 64, 64), np.uint16))
+    before, gen, src = viv._bridge_image, viv._bridge_gen, dict(viv._zarr_source)
+
+    class Broken:
+        axes = ["t", "c", "z", "y", "x"]
+        dtype = np.dtype("uint16")
+        omero_channels: list = []
+
+        class _L:
+            shape, chunks, dtype = (1, 1, 1, 8, 8), (1, 1, 1, 8, 8), np.dtype("uint16")
+
+            def __getitem__(self, idx):
+                raise OSError("disk gone")
+
+        levels = [_L()]
+
+        def size(self, axis):
+            return 8 if axis in "yx" else 1
+
+    with pytest.raises(OSError):
+        viv._attach_bridge(Broken())
+    assert viv._bridge_image is before and viv._bridge_gen == gen and viv._zarr_source == src
+
+
+def test_small_range_float_array_gets_a_real_window(viv):
+    a = np.linspace(0, 0.3, 64 * 64, dtype=np.float64).reshape(64, 64)
+    viv.set_image(a)
+    ch = viv._channel_settings[0]
+    assert ch["data_min"] == 0.0 and abs(ch["data_max"] - 0.3) < 1e-6 and 0.9 < ch["max"] <= 1.0
+
+
+def test_large_array_still_gets_sampled_ranges():
+    from anybioimage.chunk_source import ArraySource, sample_channel_ranges
+    a = np.zeros((1, 1, 1, 9000, 9000), np.float32)       # lowest level 563 px, but force the cap
+    a[0, 0, 0, :, :4500] = 0.25
+    r = sample_channel_ranges(ArraySource(a), max_pixels=1000)
+    assert r and r[0][0] == 0.0 and r[0][1] == 0.25

@@ -23,6 +23,10 @@ def as_tczyx(data) -> np.ndarray:
     3D → CYX; 4D → CZYX; 5D → TCZYX; more than 5D → leading axes dropped.
     """
     data = np.asarray(data)
+    if data.dtype == bool:
+        data = data.view(np.uint8)          # same bytes, a dtype the GPU can take
+    elif data.dtype.kind == "c":
+        data = np.abs(data)                 # show the magnitude of complex data
     while data.ndim > 5:
         data = data[0]
     if data.ndim == 2:
@@ -69,6 +73,9 @@ class _ArrayLevel:
 class _SourceBase:
     axes = _AXES
     levels: list
+    # Reading every n-th pixel costs no more than reading that many pixels
+    # (unlike a zarr store, which decodes whole chunks).
+    cheap_strides = True
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -183,14 +190,21 @@ def sample_channel_ranges(src, max_pixels: int = _SAMPLE_MAX_PIXELS) -> list[tup
     The sample is the lowest pyramid level at t = first, middle, last and
     z = middle. ``abs_*`` is its min/max; ``lo``/``hi`` are its 0.5 / 99.5
     percentiles, the opening display window. Sampling several timepoints keeps
-    a timelapse that brightens or dims from opening clipped. Returns ``[]``
-    (caller keeps the dtype range) when the lowest level is over ``max_pixels``.
+    a timelapse that brightens or dims from opening clipped.
+
+    A lowest level over ``max_pixels`` is read every n-th pixel when the source
+    says that is cheap (``cheap_strides``); otherwise ``[]`` is returned and
+    the caller keeps the dtype range.
     """
     arr = src.levels[-1]
     axes = list(src.axes)
     shape = tuple(int(s) for s in arr.shape)
-    if shape[axes.index("y")] * shape[axes.index("x")] > max_pixels:
-        return []
+    pixels = shape[axes.index("y")] * shape[axes.index("x")]
+    stride = 1
+    if pixels > max_pixels:
+        if not getattr(src, "cheap_strides", False):
+            return []
+        stride = int(np.ceil(np.sqrt(pixels / max_pixels)))
     n_t = shape[axes.index("t")] if "t" in axes else 1
     n_c = shape[axes.index("c")] if "c" in axes else 1
     kept = [ax for ax in axes if ax in ("c", "y", "x")]
@@ -198,7 +212,9 @@ def sample_channel_ranges(src, max_pixels: int = _SAMPLE_MAX_PIXELS) -> list[tup
     for t in sorted({0, n_t // 2, n_t - 1}):
         idx = []
         for i, ax in enumerate(axes):
-            if ax in ("c", "y", "x"):
+            if ax in ("y", "x"):
+                idx.append(slice(None, None, stride))
+            elif ax == "c":
                 idx.append(slice(None))
             elif ax == "z":
                 idx.append(shape[i] // 2)

@@ -28,7 +28,8 @@ function hexToRgb(hex) {
 function contrastFor(channel) {
   const dmin = channel.data_min ?? 0;
   const dmax = channel.data_max ?? 65535;
-  const span = Math.max(dmax - dmin, 1);
+  // Not max(span, 1): float images often span less than 1 (e.g. 0..0.3).
+  const span = dmax > dmin ? dmax - dmin : 1;
   return [dmin + (channel.min ?? 0) * span, dmin + (channel.max ?? 1) * span];
 }
 

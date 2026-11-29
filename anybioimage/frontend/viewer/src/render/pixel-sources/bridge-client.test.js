@@ -248,3 +248,104 @@ describe('compressed tiles', () => {
     src.destroy();
   });
 });
+
+describe('branch review fixes', () => {
+  function rawModel() {
+    const listeners = new Set();
+    const model = {
+      sent: [],
+      send: (m) => model.sent.push(m),
+      on: (n, cb) => listeners.add(cb),
+      off: (n, cb) => listeners.delete(cb),
+      emit: (content, buffers) => { for (const cb of [...listeners]) cb(content, buffers); },
+    };
+    return model;
+  }
+
+  async function deflated(typed) {
+    const { deflateSync } = await import('node:zlib');
+    const out = deflateSync(new Uint8Array(typed.buffer));
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+  }
+
+  it('sends the image generation with every batch', async () => {
+    const model = rawModel();
+    const client = new BridgeClient(model, { gen: 7 });
+    const src = new AnywidgetPixelSource(model, { shape: SHAPE, dtype: 'Uint8', tileSize: 512, client });
+    src.getTile({ x: 0, y: 0, selection: { t: 0, c: 0, z: 0 } }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 5));
+    expect(model.sent[0].gen).toBe(7);
+    src.destroy();
+  });
+
+  it('a level does not inflate tiles that belong to another level', async () => {
+    const Real = globalThis.DecompressionStream;
+    let inflations = 0;
+    globalThis.DecompressionStream = class extends Real {
+      constructor(...a) { super(...a); inflations += 1; }
+    };
+    try {
+      const model = rawModel();
+      const client = new BridgeClient(model);
+      const mk = (level) => new AnywidgetPixelSource(model, {
+        shape: SHAPE, dtype: 'Uint8', tileSize: 512, level, client,
+      });
+      const [a, b, c] = [mk(0), mk(1), mk(2)];
+      const p = a.getTile({ x: 0, y: 0, selection: { t: 0, c: 0, z: 0 } });
+      await new Promise((r) => setTimeout(r, 5));
+      model.emit({ kind: 'chunk', requestId: model.sent[0].tiles[0].requestId, ok: true, w: 2, h: 2,
+        dtype: 'uint8', enc: 'zs' }, [await deflated(new Uint8Array([1, 2, 3, 4]))]);
+      expect(Array.from((await p).data)).toEqual([1, 2, 3, 4]);
+      expect(inflations).toBe(1);
+      [a, b, c].forEach((s) => s.destroy());
+    } finally {
+      globalThis.DecompressionStream = Real;
+    }
+  });
+
+  it('destroy while a tile is inflating settles its promise', async () => {
+    const model = rawModel();
+    const client = new BridgeClient(model);
+    const src = new AnywidgetPixelSource(model, { shape: SHAPE, dtype: 'Uint8', tileSize: 512, client });
+    const p = src.getTile({ x: 0, y: 0, selection: { t: 0, c: 0, z: 0 } });
+    await new Promise((r) => setTimeout(r, 5));
+    model.emit({ kind: 'chunk', requestId: model.sent[0].tiles[0].requestId, ok: true, w: 2, h: 2,
+      dtype: 'uint8', enc: 'zs' }, [await deflated(new Uint8Array([1, 2, 3, 4]))]);
+    src.destroy();
+    await expect(Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('hung')), 500))]))
+      .rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('prefetches no more tiles than the tile cache can hold beside the visible ones', async () => {
+    vi.useFakeTimers();
+    try {
+      const model = rawModel();
+      const client = new BridgeClient(model);
+      const big = [6, 1, 4, 512 * 8, 512 * 8];
+      const src = new AnywidgetPixelSource(model, {
+        shape: big, dtype: 'Uint8', tileSize: 512, client, cacheSize: 32,
+      });
+      const ps = [];
+      for (let i = 0; i < 40; i++) {
+        ps.push(src.getTile({ x: i % 8, y: Math.floor(i / 8), selection: { t: 2, c: 0, z: 0 } }));
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      for (const t of model.sent[0].tiles) {
+        model.emit({ kind: 'chunk', requestId: t.requestId, ok: true, w: 1, h: 1, dtype: 'uint8' },
+          [new Uint8Array([1]).buffer]);
+      }
+      await Promise.all(ps);
+      await vi.advanceTimersByTimeAsync(100);
+      const pre = model.sent.filter((m) => m.priority === 1).flatMap((m) => m.tiles);
+      expect(pre.length).toBeGreaterThan(0);
+      expect(pre.length).toBeLessThanOrEqual(20);                       // 2 planes x floor(32 / 3)
+      // The tiles asked for last (the current viewport) are the ones kept.
+      expect(pre.every((t) => t.ty === 4 || (t.ty === 3 && t.tx >= 6))).toBe(true);
+      // Forward plane first: it is the likelier next step.
+      expect(pre[0].t).toBe(3);
+      src.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
