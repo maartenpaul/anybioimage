@@ -85,3 +85,11 @@ def test_sam_input_respects_channel_visibility(viv):
     viv._channel_settings = settings
     img = viv._prepare_sam_image()
     assert abs(float(img[:300].mean()) - float(img[300:].mean())) < 1  # only the flat channel is left
+
+
+def test_viewer_height_trait(viv):
+    assert viv.viewer_height == 560 and viv.canvas_height == 800
+    v = BioImageViewer(viewer_height=720)
+    assert v.viewer_height == 720
+    assert v.trait_metadata("viewer_height", "sync") is True
+    v.close()

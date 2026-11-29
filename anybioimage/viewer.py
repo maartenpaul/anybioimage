@@ -149,7 +149,10 @@ class BioImageViewer(
     _delete_sam_at = traitlets.Dict(allow_none=True).tag(sync=True)
 
     # Viewer layout
-    canvas_height = traitlets.Int(800).tag(sync=True)
+    canvas_height = traitlets.Int(800).tag(sync=True)   # canvas2d backend: height of the image area
+    # viv backend: height of the whole widget. 560 px fits a marimo cell
+    # output (about 610 px) without the "expand" click.
+    viewer_height = traitlets.Int(560).tag(sync=True)
 
     # Tile-based loading
     _tile_size = traitlets.Int(256).tag(sync=True)
