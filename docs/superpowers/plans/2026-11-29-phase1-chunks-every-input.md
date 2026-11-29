@@ -277,7 +277,43 @@ def test_swap_resets_seq(viv): ...
 
 ## Results
 
-(filled in by Task 7)
+Measured 2026-11-29, headless Chromium, marimo 0.23.8 (`marimo run`), one run per row,
+`tools/perf/run.sh`. All values in ms. "Step" is the first pass, one plane at a time.
+
+| Case | Step median / max | Revisit median | Jump median / max | Frame gap max | Scrub lands right |
+|---|---|---|---|---|---|
+| Spike 2026-11-28 (before this plan), uint16 2048 | 850 / 1733 | 126 | not measured | 117 | yes |
+| After batching + stale drop + prefetch, uint16 2048 | 348 / 866 | 80 | 904 / 1235 | 48 | yes |
+| **Final (plus tile compression), uint16 2048** | **104 / 598** | **88** | **650 / 760** | **54** | **yes** |
+| Final, uint8 2048 | 88 / 435 | 78 | 466 / 468 | 57 | yes |
+| Final, float32 2048 | 80 / 852 | 108 | 882 / 889 | 68 | yes |
+| Final, uint16 6T x 1C x 4Z x 4096 | 77 / 373 | 79 | 524 / 566 | 58 | yes |
+| Final, `examples/image.zarr` (10T x 3Z x 2048, existing bridge path) | 95 / 466 | 72 | n/a (Z < 4) | 60 | yes |
+| canvas2d on the reference array, same branch | 212 / 7636, 2 stuck planes | 46 | (thumbnail only) | 1194 | yes |
+| JupyterLab 4.6.6, final, uint16 2048 (older driver, T and Z passes only) | 121 / 577 | 117 | not measured | 75 | not measured |
+
+No browser console errors in any run. `examples/image.tif` (one plane, 1040 x 1408 uint8) is
+covered by a unit test that serves a tile through the bridge; with one plane there is nothing
+to step.
+
+Against the targets: stepping (<= 400 median, <= 1000 max), revisit (<= 150), frame gap (<= 150)
+and scrub are met in every case. **Jump (<= 600 median) is met for uint8 and for 4096 px, missed
+for uint16 2048 (650) and float32 2048 (882).**
+
+Where the jump time goes (traced once, uint16 2048, before compression): the request reaches
+the kernel 105 ms after the slider moves, the kernel answers all 8 tiles within 15 ms, and
+marimo's server then delivers them one at a time at about 90 ms per 0.5 MB tile. The cost is
+per byte through marimo, so compression helped in proportion to how well the data shrinks; the
+benchmark arrays are random noise in the low byte, close to the worst case (uint16 to 58%).
+
+Decision at the gate: approach B (HTTP side channel) is not reopened. Stepping, which is what
+browsing is, is 4x under target and has no freezes; the jump miss is 50 ms on worst-case data
+for uint16 and real only for float32. The remaining jump cost is the 105 ms request latency
+plus marimo's per-byte cost; phase 2 can look at the request latency when it rewrites the
+slider handling.
+
+Not measured: real mouse drags, Firefox/Safari, a remote JupyterHub, bioio files with several
+planes, lazy (over 2 GB) bioio files in the browser, more than one viewer on a page.
 
 ## Self-review notes
 

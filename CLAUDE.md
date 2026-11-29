@@ -11,7 +11,7 @@ Interactive anywidget for visualizing biological images in Jupyter and marimo no
 - **Tile-based rendering** - Viewport-aware caching: precomputes visible tiles first across all T/Z, then fills the rest off-screen
 - **BioImage format support** - TIFF, OME-Zarr, and other formats via bioio
 - **HCS plate support** - OME-Zarr plate visualization with well and FOV selection
-- **Opt-in Viv backend** - `BioImageViewer(render_backend="viv")` renders OME-Zarr with WebGL (deck.gl/Viv); remote http(s) stores are fetched by the browser, local/S3/GCS stores through the kernel chunk bridge
+- **Opt-in Viv backend** - `BioImageViewer(render_backend="viv")` renders with WebGL (deck.gl/Viv); remote http(s) OME-Zarr is fetched by the browser, everything else (local/S3/GCS OME-Zarr, numpy arrays, bioio images) goes through the kernel chunk bridge
 
 ## Project Structure
 
@@ -98,9 +98,12 @@ The main widget class with these capabilities:
 
 `BioImageViewer(render_backend="viv")` opts in to the Viv backend; default `canvas2d` is unchanged.
 
-**Viv** renders OME-Zarr in two ways, selected by `_zarr_source.mode`:
+**Viv** renders in two ways, selected by `_zarr_source.mode`:
 - `"url"` — `http(s)://…zarr` strings: browser-direct chunk fetch via Viv's `loadOmeZarr` (zarr v2 only; the server must allow CORS).
 - `"bridge"` — local paths (`str`/`Path`), `file://`, `s3://`, `gs://` and `zarr.Group` inputs: the kernel opens the store with zarr-python 3 (v2 + v3, NGFF v0.4/v0.5) and serves per-level tiles over `model.send` (`anybioimage/mixins/zarr_bridge.py` ↔ `src/render/pixel-sources/anywidget-source.js` + `bridge-source.js`). Reads whole zarr chunk blocks once and caches every tile they contain in a byte-budgeted LRU (`viewer.bridge_cache_bytes`, default 256 MB); sibling requests for one block are de-duplicated in flight. No full-plane loads, no RAM cap.
+  The same bridge serves numpy arrays (`chunk_source.ArraySource`: zero-copy, strided pyramid levels) and bioio images (`ArraySource` when they fit 2 GB, else `chunk_source.LazyPlaneSource`: one level per native resolution level, whole planes in a 256 MB LRU). Anything with `axes`, `dtype`, `omero_channels`, `size(axis)` and `levels[i].shape/.chunks/.dtype/[slices]` can be attached with `_attach_bridge`.
+- Bridge requests: the browser's `BridgeClient` (`src/render/pixel-sources/bridge-client.js`) sends every tile of one tick as one `{kind:"chunks", client, seq, priority, deflate, tiles}` message. `seq` counts T/Z steps; the kernel answers queued tiles of older steps `{stale:true}` without reading them. After the visible tiles of a step arrive, the client prefetches the same tiles of the neighbouring planes on the axis last moved (priority 1, served after visible work). Replies are byte-shuffled + zlib level 1 (`enc:"zs"`) when the browser has `DecompressionStream`: marimo carries buffers as base64 in JSON over a deflating websocket at roughly 90 ms per 0.5 MB, so bytes are the cost.
+- Measuring: `tools/perf/` (README there). Reference numbers (marimo, numpy 6T x 2C x 4Z x 2048² uint16, fit-to-screen): step about 100 ms, revisit about 90 ms, jump to a never-fetched plane about 650 ms, no frame gap over 60 ms.
 
 **marimo threading gotcha:** marimo's runtime context is a `threading.local`, so a widget
 `self.send()` from a plain worker thread is silently dropped (`MarimoComm._broadcast` swallows
@@ -109,13 +112,13 @@ The main widget class with these capabilities:
 thread, a plain daemon thread otherwise — and spawns them lazily from `_on_bridge_msg` (the kernel
 thread). Any future background thread that must reach the frontend needs the same treatment.
 
-Everything else (numpy, BioImage, TIFF/CZI paths) silently falls back to Canvas2D (one `INFO` log line). `set_image(..., storage_options=...)` / `set_plate(..., storage_options=...)` pass fsspec options (credentials, `anon`) for remote stores; `pip install anybioimage[remote]` adds s3fs + gcsfs.
+Masks, annotation tools, SAM, histogram and auto-contrast do not work on Viv-rendered images yet (planned: `docs/superpowers/specs/2026-11-29-one-gpu-viewer-design.md`, phase 2). `set_image(..., storage_options=...)` / `set_plate(..., storage_options=...)` pass fsspec options (credentials, `anon`) for remote stores; `pip install anybioimage[remote]` adds s3fs + gcsfs.
 
 **NGFF metadata** lives in one module, `anybioimage/ngff.py` (lenient v0.4 top-level / v0.5+ `ome` block parsing, `open_image → NgffImage`, plate helpers, kernel-side http probe). Spec changes go there; per-version store fixtures are in `tests/conftest.py`.
 
 **Traitlets added for the viv backend:**
 - `_render_backend` (`Unicode`, synced) — `"canvas2d"` or `"viv"`
-- `_zarr_source` (`Dict`, synced) — `{mode:"url", url, headers}` or `{mode:"bridge", levels:[{shape,chunks}], labels, dtype}`; set by `_set_zarr_url()` / `_attach_bridge()`; cleared on non-zarr `set_image` calls
+- `_zarr_source` (`Dict`, synced) — `{mode:"url", url, headers}` or `{mode:"bridge", levels:[{shape,chunks}], labels, dtype}`; set by `_set_zarr_url()` / `_attach_bridge()`; on the viv backend every `set_image` call sets it
 - `_render_ready` (`Bool`, synced) — flips `True` when Viv has rendered the first frame; re-armed `False` on each new zarr source
 - `bridge_cache_bytes` (`Int`, not synced) — byte budget of the kernel tile cache
 

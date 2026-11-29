@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Viv backend: numpy arrays and bioio images (TIFF, CZI, ND2, ...) now render through the kernel
+  chunk bridge instead of falling back to Canvas2D. `set_image(array)` no longer copies or
+  precomputes anything; images over 2 GB stay lazy and are read a plane at a time.
+- Viv backend: stores and arrays without OMERO metadata open with a p0.5 / p99.5 contrast window
+  taken from a small sample, like the Canvas2D backend.
+
+### Changed
+- Viv chunk bridge is faster when stepping through T and Z, most of all in marimo: the visible
+  tiles of a step go to the kernel in one message, steps you scrubbed past are skipped, the
+  neighbouring planes are fetched ahead, and tiles are compressed on the way to the browser.
+  Measured in marimo on a 6T x 2C x 4Z x 2048 x 2048 uint16 array: about 100 ms per step
+  (Canvas2D: about 210 ms, with 6 to 7 s outliers), no page freezes.
+- Changing a channel's contrast or colour on the Viv backend no longer reloads the tiles.
+
 ## [0.4.0] - 2026-11-22
 
 ### Added
