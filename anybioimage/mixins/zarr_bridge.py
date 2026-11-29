@@ -429,6 +429,48 @@ class ZarrBridgeMixin:
             return
         self._swap_bridge_image(None, self._bridge_dtype)
 
+    # ---- whole planes for the kernel's own use ----------------------------
+
+    def _bridge_plane(self, t: int, c: int, z: int, max_side: int | None = None) -> np.ndarray:
+        """One YX plane of the bridged image, for histogram, auto-contrast and SAM.
+
+        Full resolution by default. With ``max_side`` the first pyramid level
+        whose longer side fits is used; if none fits, the lowest level is read
+        every n-th pixel. Statistics on a huge image then stay small in memory
+        (a store without a pyramid still has to decode the chunks it touches).
+        """
+        img = self._bridge_image
+        if img is None:
+            raise RuntimeError("no bridged image attached")
+        axes = list(img.axes)
+        yi, xi = axes.index("y"), axes.index("x")
+        level = img.levels[0]
+        if max_side is not None:
+            level = img.levels[-1]
+            for candidate in img.levels:
+                if max(int(candidate.shape[yi]), int(candidate.shape[xi])) <= max_side:
+                    level = candidate
+                    break
+        step = 1
+        if max_side is not None:
+            longest = max(int(level.shape[yi]), int(level.shape[xi]))
+            step = max(1, -(-longest // int(max_side)))
+        wanted = {"t": int(t), "c": int(c), "z": int(z)}
+        idx: list = []
+        for i, ax in enumerate(axes):
+            if ax in _SPATIAL:
+                idx.append(slice(None, None, step))
+            elif ax in wanted:
+                if not 0 <= wanted[ax] < int(level.shape[i]):
+                    raise IndexError(f"{ax}={wanted[ax]} outside extent {int(level.shape[i])}")
+                idx.append(wanted[ax])
+            else:
+                idx.append(0)
+        for ax, pos in wanted.items():
+            if ax not in axes and pos != 0:
+                raise IndexError(f"{ax}={pos} but the image has no {ax} axis")
+        return np.asarray(level[tuple(idx)])
+
     # ---- message handling ------------------------------------------------
 
     def _on_bridge_msg(self, widget, content, buffers) -> None:

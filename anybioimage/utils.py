@@ -119,6 +119,68 @@ def array_to_fast_png_base64(data: np.ndarray) -> str:
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
+_LABEL_HASH = 2654435761
+
+
+def _color_labels(labels: np.ndarray) -> np.ndarray:
+    """RGBA picture of ``labels``: one fixed colour per label value, 0 transparent.
+
+    The colour is the low 24 bits of ``label * 2654435761``, computed per pixel
+    in wrapping uint32 arithmetic. The cost depends only on the number of
+    pixels, not on how many labels there are or how large their values are
+    (the earlier per-label loop took ~0.7 s for 40 labels at 3 MP).
+    """
+    seed = labels.astype(np.uint32) * np.uint32(_LABEL_HASH)
+    rgba = np.empty((*labels.shape, 4), dtype=np.uint8)
+    rgba[..., 0] = (seed >> np.uint32(16)).astype(np.uint8)
+    rgba[..., 1] = (seed >> np.uint32(8)).astype(np.uint8)
+    rgba[..., 2] = seed.astype(np.uint8)
+    rgba[..., 3] = np.where(labels != 0, 255, 0)      # label 0 hashes to 0, so background is all zero
+    return rgba
+
+
+def _shifted(a: np.ndarray, fill) -> list[np.ndarray]:
+    """The four edge neighbours of every pixel; outside the image counts as ``fill``."""
+    p = np.pad(a, 1, mode="constant", constant_values=fill)
+    return [p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]]
+
+
+def _contour_labels(labels: np.ndarray, width: int) -> np.ndarray:
+    """Label image holding only outlines; everything else 0.
+
+    Each object paints its outermost pixel ring and every pixel within
+    ``width`` steps outside it, also where that lies inside a neighbouring
+    object; where several objects paint a pixel the largest label value wins.
+    This is what drawing the objects one by one in ascending order gives
+    (dilate by ``width``, minus the object eroded by one), computed for all
+    objects at once: the two largest distinct labels within ``width`` steps
+    are carried outward, so "largest label here that is not my own" is known.
+    """
+    work = np.int64 if labels.dtype.itemsize >= 8 or labels.dtype == np.uint32 else np.int32
+    none = np.iinfo(work).min
+    own = labels.astype(work)
+    own[own == 0] = none
+
+    ring = np.zeros(labels.shape, dtype=bool)
+    for nb in _shifted(labels, 0):
+        ring |= nb != labels
+    ring &= labels != 0
+
+    first, second = own, np.full(labels.shape, none, dtype=work)
+    for _ in range(max(int(width), 0)):
+        n1, n2 = first, second
+        for b1, b2 in zip(_shifted(first, none), _shifted(second, none)):
+            hi = np.maximum(n1, b1)
+            lo = np.minimum(n1, b1)
+            n2 = np.maximum(np.where(lo != hi, lo, none), np.maximum(n2, b2))
+            n1 = hi
+        first, second = n1, n2
+
+    other = np.where(first != own, first, second)
+    painted = np.maximum(np.where(ring, own, none), other)
+    return np.where(painted == none, 0, painted)
+
+
 def labels_to_rgba(
     labels: np.ndarray, contours_only: bool = False, contour_width: int = 1
 ) -> np.ndarray:
@@ -132,36 +194,16 @@ def labels_to_rgba(
     Returns:
         RGBA image as uint8 array (H, W, 4)
     """
-    height, width = labels.shape[:2]
-    rgba = np.zeros((height, width, 4), dtype=np.uint8)
-
-    unique_labels = np.unique(labels)
-    for label in unique_labels:
-        if label == 0:
-            continue
-        seed = int(label) * 2654435761
-        r = (seed >> 16) & 0xFF
-        g = (seed >> 8) & 0xFF
-        b = seed & 0xFF
-        mask = labels == label
-
-        if contours_only:
-            from scipy import ndimage
-            binary_mask = mask.astype(np.uint8)
-            dilated = ndimage.binary_dilation(binary_mask, iterations=contour_width)
-            eroded = ndimage.binary_erosion(binary_mask, iterations=1)
-            boundary = dilated & ~eroded
-            rgba[boundary, 0] = r
-            rgba[boundary, 1] = g
-            rgba[boundary, 2] = b
-            rgba[boundary, 3] = 255
-        else:
-            rgba[mask, 0] = r
-            rgba[mask, 1] = g
-            rgba[mask, 2] = b
-            rgba[mask, 3] = 255
-
-    return rgba
+    labels = np.squeeze(np.asarray(labels))
+    if labels.ndim != 2:
+        raise ValueError(f"labels must be a 2D array of label values, got shape {labels.shape}")
+    if labels.dtype == bool:
+        labels = labels.astype(np.uint8)
+    elif not np.issubdtype(labels.dtype, np.integer):
+        labels = np.nan_to_num(labels).astype(np.int64)
+    if contours_only:
+        labels = _contour_labels(labels, contour_width)
+    return _color_labels(labels)
 
 
 def composite_channels(

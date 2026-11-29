@@ -149,7 +149,10 @@ class BioImageViewer(
     _delete_sam_at = traitlets.Dict(allow_none=True).tag(sync=True)
 
     # Viewer layout
-    canvas_height = traitlets.Int(800).tag(sync=True)
+    canvas_height = traitlets.Int(800).tag(sync=True)   # canvas2d backend: height of the image area
+    # viv backend: height of the whole widget. 560 px fits a marimo cell
+    # output (about 610 px) without the "expand" click.
+    viewer_height = traitlets.Int(560).tag(sync=True)
 
     # Tile-based loading
     _tile_size = traitlets.Int(256).tag(sync=True)
@@ -187,6 +190,9 @@ class BioImageViewer(
             # Must be set BEFORE super().__init__ — anywidget snapshots _esm
             # from the instance during widget construction.
             self._esm = get_backend_esm(render_backend)
+            # The stylesheet below belongs to the Canvas2D UI; the viv shell
+            # injects its own, and unscoped rules here would leak into it.
+            self._css = ""
         super().__init__(**kwargs)
         self._mask_arrays = {}  # Store raw label arrays by mask id
         self._mask_caches = {}  # Cache rendered versions by mask id

@@ -14,6 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Viv backend: stores and arrays without OMERO metadata open with a p0.5 / p99.5 contrast window
   taken from a small sample, like the Canvas2D backend.
 
+### Added
+- Viv backend: new widget layout. A layer list on the left (Shapes, each mask, each channel)
+  with the active layer's controls below it; drawing tools appear in the toolbar when the
+  Shapes layer is active. The whole widget is `viewer_height` tall (default 560 px), so it
+  fits a marimo cell without expanding the output.
+- Viv backend: masks, rectangles, polygons, points, selection and deletion, SAM prompts,
+  histograms and Auto contrast now work on Viv-rendered images (numpy, bioio, local and
+  `s3://` / `gs://` OME-Zarr). Min / max are shown in data values.
+
+### Changed
+- Mask colouring (`labels_to_rgba`) is a table lookup instead of a loop over labels: 37 ms
+  instead of 680 ms for a 1536 x 2048 plane with 40 labels, outlines 63 ms instead of
+  seconds and without scipy. Colours are unchanged. This removes most of the wait when
+  stepping through T or Z with a mask stack, on both backends.
+
 ### Fixed
 - Viv backend: loading a second image with the same shape and dtype (or switching between HCS
   fields of the same size) no longer keeps showing tiles of the previous image.

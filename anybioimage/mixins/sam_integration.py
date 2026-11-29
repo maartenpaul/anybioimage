@@ -4,7 +4,9 @@ import logging
 
 import numpy as np
 
-from ..utils import array_to_base64, labels_to_rgba
+from ..utils import array_to_base64, hex_to_rgb, labels_to_rgba
+
+_SAM_MAX_SIDE = 4096  # longest plane side handed to SAM on the viv path
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +223,8 @@ class SAMIntegrationMixin:
         """
         if not hasattr(self, "_sam_model") or self._sam_model is None:
             return None
+        if getattr(self, "_bridge_image", None) is not None:
+            return self._bridge_sam_image()
         if not hasattr(self, "_image_array") or self._image_array is None:
             return None
 
@@ -228,6 +232,31 @@ class SAMIntegrationMixin:
         if image.ndim == 2:
             image = np.stack([image, image, image], axis=-1)
         return image
+
+    def _bridge_sam_image(self) -> np.ndarray | None:
+        """What the viewer shows at the current T/Z, as RGB uint8 (viv path).
+
+        Visible channels are windowed with their display limits, tinted with
+        their colour and added. Planes longer than 4096 px come from a lower
+        pyramid level; ``_sam_scale`` maps prompts onto it.
+        """
+        out = None
+        for i, ch in enumerate(self._channel_settings):
+            if ch.get("visible") is False:
+                continue
+            plane = self._bridge_plane(self.current_t, ch.get("index", i), self.current_z,
+                                       max_side=_SAM_MAX_SIDE).astype(np.float32)
+            dmin, dmax = float(ch.get("data_min", 0.0)), float(ch.get("data_max", 1.0))
+            span = (dmax - dmin) if dmax > dmin else 1.0
+            lo = dmin + float(ch.get("min", 0.0)) * span
+            hi = dmin + float(ch.get("max", 1.0)) * span
+            norm = np.clip((plane - lo) / ((hi - lo) if hi > lo else 1.0), 0.0, 1.0)
+            rgb = np.array(hex_to_rgb(ch.get("color", "#ffffff")), np.float32)
+            layer = norm[..., None] * rgb
+            out = layer if out is None else out + layer
+        if out is None:
+            return None
+        return np.clip(out, 0, 255).astype(np.uint8)
 
     def _add_sam_mask(self, mask_data: np.ndarray):
         """Add a new SAM mask to the labels array and update the mask layer.
