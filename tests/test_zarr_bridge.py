@@ -238,6 +238,17 @@ def test_attach_bridge_without_omero_samples_lowest_level(viv, v04_sloppy_store)
     assert ch["name"] == "Ch 0"
 
 
+def test_attach_bridge_array_sets_percentile_window(viv):
+    from anybioimage.chunk_source import ArraySource
+    a = np.full((1, 1, 1, 64, 64), 100, np.uint16)
+    a[0, 0, 0, :8] = 1100
+    a[0, 0, 0, 0, 0] = 60000
+    viv._attach_bridge(ArraySource(a, channel_names=["DAPI"]))
+    ch = viv._channel_settings[0]
+    assert ch["data_min"] == 100 and ch["data_max"] == 60000 and 0 < ch["max"] < 0.1
+    assert ch["name"] == "DAPI"
+
+
 def test_chunk_request_replies_with_bytes(viv, v04_store):
     viv._attach_bridge(ngff.open_image(v04_store))
     viv._handle_custom_msg({"kind": "chunk", "requestId": 7, "level": 1, "t": 1, "c": 2, "z": 0,
@@ -334,10 +345,13 @@ def test_attach_during_flight_never_serves_stale_pixels(viv, v04_store):
     assert all(k[0] == viv._bridge_gen for k in viv._bridge_cache._d)
 
 
-def test_detach_on_numpy_load_clears_bridge(viv, v04_store):
+def test_numpy_load_replaces_bridged_zarr(viv, v04_store):
     viv._attach_bridge(ngff.open_image(v04_store))
+    old = viv._bridge_image
     viv.set_image(np.zeros((16, 16), dtype=np.uint8))
-    assert viv._zarr_source == {} and viv._bridge_image is None and len(viv._bridge_cache) == 0
+    assert viv._zarr_source["mode"] == "bridge" and viv._zarr_source["dtype"] == "uint8"
+    assert viv._bridge_image is not old and len(viv._bridge_cache) == 0
+    assert (viv.height, viv.width, viv.dim_c) == (16, 16, 1)
 
 
 def test_bridge_cache_bytes_traitlet_resizes(viv):
@@ -441,3 +455,239 @@ def test_make_bridge_thread_falls_back_when_marimo_thread_raises(monkeypatch):
     monkeypatch.setattr(ctx_types, "runtime_context_installed", lambda: True)
     monkeypatch.setattr(marimo, "Thread", boom)
     assert type(zb.make_bridge_thread(lambda: None, "x")) is threading.Thread
+
+
+# --- batched requests, step sequence, stale drop ------------------------------
+
+
+def _tile(rid, t=0, tx=0, ty=0, level=0, c=0, z=0, size=32):
+    return {"requestId": rid, "level": level, "t": t, "c": c, "z": z, "tx": tx, "ty": ty, "tileSize": size}
+
+
+def _blocking_source(shape=(8, 1, 1, 64, 64)):
+    data = (np.arange(int(np.prod(shape))) % 60000).astype(np.uint16).reshape(shape)
+    arr = BlockingFakeArray(data, chunks=(1, 1, 1, 32, 32))
+    img = ngff.NgffImage(group=None, version="0.4", axes=list("tczyx"), levels=[arr],
+                         dtype=np.dtype("uint16"), omero_channels=[{"label": "c"}])
+    return img, arr
+
+
+def _by_id(v):
+    return {content["requestId"]: content for content, _ in v._sent}
+
+
+def test_batched_chunks_all_answered(viv, v04_store):
+    viv._attach_bridge(ngff.open_image(v04_store))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0,
+                            "tiles": [_tile(1), _tile(2, tx=1), _tile(3, ty=1), _tile(4, t=1)]}, [])
+    _wait_sent(viv, 4)
+    replies = _by_id(viv)
+    assert sorted(replies) == [1, 2, 3, 4] and all(r["ok"] for r in replies.values())
+    assert all(len(buffers[0]) == 32 * 32 * 2 for _, buffers in viv._sent)
+
+
+def test_stale_step_is_dropped_but_latest_served(viv):
+    img, arr = _blocking_source()
+    viv._attach_bridge(img)
+    # Step 1: 8 distinct tiles. Four park the four workers inside the read, four wait queued.
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0,
+                            "tiles": [_tile(i, t=0, tx=i % 2, ty=(i // 2) % 2, z=0, c=0) for i in range(4)]
+                            + [_tile(10 + i, t=1, tx=i % 2, ty=(i // 2) % 2) for i in range(4)]}, [])
+    assert arr.entered.wait(5.0)
+    time.sleep(0.1)                                   # let all four workers reach the gate
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 2, "priority": 0,
+                            "tiles": [_tile(20, t=5), _tile(21, t=5, tx=1)]}, [])
+    arr.gate.set()
+    _wait_sent(viv, 10)
+    replies = _by_id(viv)
+    assert len(replies) == 10                          # nothing left unanswered
+    assert replies[20]["ok"] and replies[21]["ok"]
+    stale = [rid for rid, r in replies.items() if r.get("stale")]
+    assert sorted(stale) == [10, 11, 12, 13]           # queued step-1 work never read
+    assert all(replies[i]["ok"] for i in range(4))     # reads already running finish
+    assert all(not r["ok"] for rid, r in replies.items() if rid in stale)
+
+
+def test_stale_is_per_client(viv):
+    img, arr = _blocking_source()
+    arr.gate.set()
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 9, "priority": 0, "tiles": [_tile(1)]}, [])
+    viv._handle_custom_msg({"kind": "chunks", "client": "b", "seq": 1, "priority": 0, "tiles": [_tile(2, t=1)]}, [])
+    _wait_sent(viv, 2)
+    assert all(r["ok"] for r in _by_id(viv).values())
+
+
+def test_prefetch_runs_after_visible(viv, monkeypatch):
+    img, arr = _blocking_source()
+    viv._bridge_workers.shutdown()
+    viv._bridge_workers = zb._BridgeWorkers(1)
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(1)]}, [])
+    assert arr.entered.wait(5.0)                       # the single worker is parked
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 1,
+                            "tiles": [_tile(2, t=1), _tile(3, t=2)]}, [])
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(4, tx=1)]}, [])
+    arr.gate.set()
+    _wait_sent(viv, 4)
+    order = [content["requestId"] for content, _ in viv._sent]
+    assert order == [1, 4, 2, 3]
+
+
+def test_cached_tile_is_answered_without_queueing(viv):
+    img, arr = _blocking_source()
+    arr.gate.set()
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(1)]}, [])
+    _wait_sent(viv, 1)
+    reads = arr.reads
+    arr.gate.clear()                                   # any new read would now block
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 0, "priority": 1, "tiles": [_tile(2)]}, [])
+    assert _by_id(viv)[2]["ok"] and arr.reads == reads  # answered synchronously, even though seq is old
+    arr.gate.set()
+
+
+def test_swap_forgets_client_sequences(viv):
+    img, arr = _blocking_source()
+    arr.gate.set()
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 50, "priority": 0, "tiles": [_tile(1)]}, [])
+    _wait_sent(viv, 1)
+    viv.set_image(np.zeros((1, 1, 1, 64, 64), np.uint16))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(2)]}, [])
+    _wait_sent(viv, 2)
+    assert _by_id(viv)[2]["ok"]
+
+
+def test_legacy_single_chunk_message_is_never_stale(viv):
+    img, arr = _blocking_source()
+    arr.gate.set()
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 5, "priority": 0, "tiles": [_tile(1)]}, [])
+    viv._handle_custom_msg({"kind": "chunk", **_tile(2, t=3)}, [])
+    _wait_sent(viv, 2)
+    assert _by_id(viv)[2]["ok"]
+
+
+def test_bad_tile_in_batch_gets_error_reply(viv):
+    img, arr = _blocking_source()
+    arr.gate.set()
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0,
+                            "tiles": [_tile(1, tx=99), {"requestId": 2}, _tile(3)]}, [])
+    _wait_sent(viv, 3)
+    replies = _by_id(viv)
+    assert not replies[1]["ok"] and not replies[2]["ok"] and replies[3]["ok"]
+    assert not replies[1].get("stale")
+
+
+def test_workers_order_and_fifo_within_order():
+    pool = zb._BridgeWorkers(1, _fake_factory)
+    parked, release, ran = threading.Event(), threading.Event(), []
+
+    def first():
+        parked.set()
+        release.wait(5)
+
+    pool.submit(first)
+    assert parked.wait(5)
+    pool.submit(lambda: ran.append("a"), order=(1,))
+    pool.submit(lambda: ran.append("b"), order=(0,))
+    pool.submit(lambda: ran.append("c"), order=(0,))
+    done = threading.Event()
+    pool.submit(done.set, order=(2,))
+    release.set()
+    assert done.wait(5)
+    assert ran == ["b", "c", "a"]
+    pool.shutdown()
+
+
+# --- tile compression ---------------------------------------------------------
+
+
+def _decode(payload: bytes, itemsize: int) -> bytes:
+    import zlib
+    raw = np.frombuffer(zlib.decompress(payload), np.uint8)
+    return raw.reshape(itemsize, -1).T.tobytes() if itemsize > 1 else raw.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "float32"])
+def test_encode_tile_roundtrip(dtype):
+    a = (np.arange(64 * 48) % 300).astype(dtype)
+    payload = zb.encode_tile(a.tobytes(), a.dtype.itemsize)
+    assert payload is not None and len(payload) < a.nbytes / 2
+    assert _decode(payload, a.dtype.itemsize) == a.tobytes()
+
+
+def test_encode_tile_gives_up_on_incompressible_data():
+    noise = np.random.default_rng(0).integers(0, 256, 64 * 64, dtype=np.uint8)
+    assert zb.encode_tile(noise.tobytes(), 1) is None
+
+
+def test_batch_with_deflate_gets_compressed_replies(viv, v04_store):
+    viv._attach_bridge(ngff.open_image(v04_store))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "deflate": True,
+                            "tiles": [_tile(1), _tile(2, tx=1)]}, [])
+    _wait_sent(viv, 2)
+    raw = np.asarray(ngff.open_image(v04_store).levels[0][0, 0, 0, :32, :32]).astype("uint16").tobytes()
+    for content, buffers in viv._sent:
+        assert content["ok"] and content["enc"] == "zs" and len(buffers[0]) < 32 * 32 * 2
+    first = next(b for c, b in viv._sent if c["requestId"] == 1)
+    assert _decode(first[0], 2) == raw
+
+
+def test_batch_without_deflate_gets_raw_replies_even_after_a_compressed_one(viv, v04_store):
+    viv._attach_bridge(ngff.open_image(v04_store))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "deflate": True,
+                            "tiles": [_tile(1)]}, [])
+    _wait_sent(viv, 1)
+    viv._handle_custom_msg({"kind": "chunks", "client": "b", "seq": 1, "priority": 0, "tiles": [_tile(2)]}, [])
+    viv._handle_custom_msg({"kind": "chunk", **_tile(3)}, [])
+    _wait_sent(viv, 3)
+    for content, buffers in viv._sent[1:]:
+        assert content["ok"] and "enc" not in content and len(buffers[0]) == 32 * 32 * 2
+
+
+def test_compressed_cache_hit_is_answered_without_queueing(viv):
+    img, arr = _blocking_source()
+    arr.gate.set()
+    viv._attach_bridge(img)
+    msg = {"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "deflate": True}
+    viv._handle_custom_msg({**msg, "tiles": [_tile(1)]}, [])
+    _wait_sent(viv, 1)
+    arr.gate.clear()
+    viv._handle_custom_msg({**msg, "tiles": [_tile(2)]}, [])
+    assert _by_id(viv)[2]["enc"] == "zs"            # sent synchronously from the handler
+    assert viv._sent[1][1][0] == viv._sent[0][1][0]
+    arr.gate.set()
+
+
+# --- generation guards (branch review) ------------------------------------------
+
+
+def test_queued_request_for_previous_image_gets_no_new_pixels(viv):
+    img, arr = _blocking_source()
+    viv._bridge_workers.shutdown()
+    viv._bridge_workers = zb._BridgeWorkers(1)
+    viv._attach_bridge(img)
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(1)]}, [])
+    assert arr.entered.wait(5.0)                      # the only worker is parked
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "tiles": [_tile(2, tx=1)]}, [])
+    viv.set_image(np.full((1, 1, 1, 64, 64), 7, np.uint16))     # swap while request 2 is queued
+    arr.gate.set()
+    _wait_sent(viv, 2)
+    late = _by_id(viv)[2]
+    assert not late["ok"] and not late.get("stale")
+
+
+def test_batch_from_a_previous_generation_is_refused(viv):
+    viv.set_image(np.zeros((1, 1, 1, 64, 64), np.uint16))
+    old = viv._zarr_source["gen"]
+    viv.set_image(np.ones((1, 1, 1, 64, 64), np.uint16))
+    viv._handle_custom_msg({"kind": "chunks", "client": "a", "seq": 1, "priority": 0, "gen": old,
+                            "tiles": [_tile(1)]}, [])
+    viv._handle_custom_msg({"kind": "chunks", "client": "b", "seq": 1, "priority": 0,
+                            "gen": viv._zarr_source["gen"], "tiles": [_tile(2)]}, [])
+    _wait_sent(viv, 2)
+    replies = _by_id(viv)
+    assert not replies[1]["ok"] and replies[2]["ok"]

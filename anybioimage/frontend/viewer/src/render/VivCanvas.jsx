@@ -116,10 +116,17 @@ export function VivCanvas({ model }) {
     }
   }, [imageLayerProps, viewState, model]);
 
+  const isBridge = zarrSource?.mode === 'bridge';
   const layers = useMemo(() => {
     if (!imageLayerProps || !imageVisible) return [];
-    return [new MultiscaleImageLayer({ id: 'viv-image', viewportId: 'ortho', ...imageLayerProps })];
-  }, [imageLayerProps, imageVisible]);
+    // Bridge mode: no request throttle, so every visible tile reaches the
+    // kernel in one batched message, and no background layer, which would
+    // fetch the whole lowest level again on every T/Z step.
+    const bridgeProps = isBridge ? { maxRequests: 0, excludeBackground: true } : {};
+    return [new MultiscaleImageLayer({
+      id: 'viv-image', viewportId: 'ortho', ...imageLayerProps, ...bridgeProps,
+    })];
+  }, [imageLayerProps, imageVisible, isBridge]);
 
   if (!zarrSource?.mode) return null;
   if (error) {

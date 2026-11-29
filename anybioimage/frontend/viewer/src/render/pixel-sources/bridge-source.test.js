@@ -50,6 +50,23 @@ describe('openBridge', () => {
     expect(srcs[1]._level).toBe(1);
     expect(srcs[0]._cacheSize).toBe(128);
   });
+  it('gives every level the same client, so one tick is one message', async () => {
+    const sent = [];
+    const model = { on: () => {}, off: () => {}, send: (m) => sent.push(m) };
+    const srcs = openBridge(model, {
+      mode: 'bridge', dtype: 'uint16', labels: ['t', 'c', 'z', 'y', 'x'],
+      levels: [{ shape: [1, 1, 1, 1024, 1024], chunks: [1, 1, 1, 512, 512] },
+        { shape: [1, 1, 1, 512, 512], chunks: [1, 1, 1, 512, 512] }],
+    });
+    srcs[0].getTile({ x: 0, y: 0, selection: { t: 0, c: 0, z: 0 } }).catch(() => {});
+    srcs[1].getTile({ x: 0, y: 0, selection: { t: 0, c: 0, z: 0 } }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 5));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].kind).toBe('chunks');
+    expect(sent[0].tiles.map((t) => t.level)).toEqual([0, 1]);
+    srcs.forEach((s) => s.destroy());
+  });
+
   it('throws for a source without levels', () => {
     expect(() => openBridge(mockModel(), { mode: 'bridge' })).toThrow(/no pyramid levels/);
   });

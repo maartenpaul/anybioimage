@@ -100,19 +100,19 @@ def test_metadata_failure_falls_back_to_bioio(monkeypatch, caplog, _fake_viv_esm
     assert v._zarr_source == {}
 
 
-def test_numpy_on_viv_falls_back_to_canvas2d(caplog, _fake_viv_esm):
+def test_numpy_on_viv_is_bridged(_fake_viv_esm):
     v = BioImageViewer(render_backend="viv")
-    with caplog.at_level(logging.INFO):
-        v.set_image(np.zeros((64, 64), dtype=np.uint16))
-    assert v._zarr_source == {}
-    assert v.image_data != ""  # Canvas2D pipeline produced a thumbnail/PNG
+    v.set_image(np.zeros((64, 64), dtype=np.uint16))
+    assert v._zarr_source["mode"] == "bridge"
+    assert v.image_data == ""  # no Canvas2D thumbnail/PNG
 
 
-def test_switching_zarr_to_numpy_clears_source(viv_viewer):
+def test_switching_zarr_url_to_numpy_switches_to_bridge(viv_viewer):
     viv_viewer.set_image("https://example.org/img.ome.zarr")
     assert viv_viewer._zarr_source.get("url")
     viv_viewer.set_image(np.zeros((32, 32), dtype=np.uint8))
-    assert viv_viewer._zarr_source == {}
+    assert viv_viewer._zarr_source["mode"] == "bridge" and "url" not in viv_viewer._zarr_source
+    assert (viv_viewer.dim_t, viv_viewer.height) == (1, 32)
 
 
 def test_omero_window_narrower_than_dtype_normalizes_against_data_range(monkeypatch, _fake_viv_esm):
@@ -239,13 +239,14 @@ def test_render_ready_rearms_on_each_new_zarr_source(viv_viewer):
 
 
 def test_numpy_then_zarr_restores_zarr_source(viv_viewer):
-    # Reverse of test_switching_zarr_to_numpy_clears_source: a numpy load clears
-    # _zarr_source, and a subsequent zarr load must repopulate it.
+    # Reverse of test_switching_zarr_url_to_numpy_switches_to_bridge: a numpy
+    # load is bridged, and a subsequent zarr URL load must detach the bridge.
     viv_viewer.set_image(np.zeros((16, 16), dtype=np.uint8))
-    assert viv_viewer._zarr_source == {}
+    assert viv_viewer._zarr_source["mode"] == "bridge"
     viv_viewer.set_image("https://example.org/img.ome.zarr")
     assert viv_viewer._zarr_source["url"] == "https://example.org/img.ome.zarr"
     assert viv_viewer.dim_t == 10  # dims repopulated from metadata
+    assert viv_viewer._bridge_image is None
 
 
 def test_local_zarr_on_viv_attaches_bridge(_fake_viv_esm, v04_store):

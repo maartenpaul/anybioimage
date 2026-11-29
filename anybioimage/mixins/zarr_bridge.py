@@ -1,11 +1,28 @@
 """Kernel-side chunk bridge: serves per-level tiles of an ``NgffImage`` to Viv.
 
 Protocol (anywidget custom messages):
-  JS → Py  {"kind": "chunk", "requestId": int, "level": int, "t": int, "c": int, "z": int,
-            "tx": int, "ty": int, "tileSize": int}
-  Py → JS  {"kind": "chunk", "requestId": int, "ok": true, "w": int, "h": int, "dtype": str}
+  JS → Py  {"kind": "chunks", "client": str, "seq": int, "priority": 0 | 1, "deflate": bool,
+            "tiles": [TILE, ...]}
+           TILE = {"requestId": int, "level": int, "t": int, "c": int, "z": int,
+                   "tx": int, "ty": int, "tileSize": int}
+           ``seq`` counts the client's T/Z steps; ``priority`` 0 = visible, 1 = prefetch.
+        or {"kind": "chunk", **TILE}   (single tile, never stale)
+  Py → JS  one reply per tile:
+           {"kind": "chunk", "requestId": int, "ok": true, "w": int, "h": int, "dtype": str}
            + buffers=[raw native-endian C-order bytes (little-endian on all supported platforms), h*w elements]
+           With ``"enc": "zs"`` the buffer is zlib-deflated after a byte shuffle (all first
+           bytes of every element, then all second bytes, ...); sent only to batches that
+           set ``deflate`` and only when it makes the tile clearly smaller.
         or {"kind": "chunk", "requestId": int, "ok": false, "error": str}
+        or {"kind": "chunk", "requestId": int, "ok": false, "stale": true}
+
+Why compress: under marimo every buffer travels as base64 inside JSON over a
+deflating websocket, which costs the server about 90 ms per 0.5 MB tile and
+sends tiles one after another. Halving the bytes halves the wait.
+
+Scheduling: visible tiles run before prefetch, newest batch first. A queued
+tile whose client has since moved to a later step is answered ``stale``
+without reading, so a fast scrub only pays for the plane it ends on.
 
 Performance rule: zarr decodes whole chunks, so a tile read costs the same as
 reading every T/C/Z plane inside that chunk. ``read_tile_block`` therefore
@@ -19,11 +36,13 @@ import itertools
 import logging
 import queue
 import threading
+import zlib
 from collections import OrderedDict
 
 import numpy as np
 
 from .. import ngff
+from ..chunk_source import sample_channel_ranges
 from .image_loading import _channel_settings_from_omero
 
 logger = logging.getLogger(__name__)
@@ -33,7 +52,30 @@ _VIV_DTYPES = {"uint8", "uint16", "uint32", "float32"}
 _SPATIAL = ("y", "x")
 
 TileKey = tuple  # cache key: (gen, level, t, c, z, ty, tx); read_tile_block emits it without gen
-TileValue = tuple  # (w, h, bytes)
+# (w, h, bytes) as read, or (w, h, payload, enc) once a compressed reply was
+# built for it: enc "zs" = shuffled + deflated, "raw" = tried, not worth it.
+TileValue = tuple
+
+_ZS_MIN_GAIN = 0.9   # keep a compressed tile only if it is under 90% of the raw size
+
+
+def encode_tile(raw: bytes, itemsize: int) -> bytes | None:
+    """Byte-shuffle and deflate one tile; ``None`` when that does not pay off.
+
+    Shuffling groups the high bytes of 16/32-bit pixels, which are nearly
+    constant in microscopy data, so even level-1 deflate shrinks them well.
+    """
+    data = np.frombuffer(raw, np.uint8)
+    if itemsize > 1:
+        data = np.ascontiguousarray(data.reshape(-1, itemsize).T)
+    payload = zlib.compress(data, 1)
+    return payload if len(payload) < len(raw) * _ZS_MIN_GAIN else None
+
+
+def decode_tile(payload: bytes, itemsize: int) -> bytes:
+    """Inverse of ``encode_tile``."""
+    data = np.frombuffer(zlib.decompress(payload), np.uint8)
+    return data.reshape(itemsize, -1).T.tobytes() if itemsize > 1 else data.tobytes()
 
 
 BRIDGE_WORKERS = 4
@@ -77,15 +119,18 @@ class _BridgeWorkers:
     def __init__(self, n_workers: int = BRIDGE_WORKERS, thread_factory=make_bridge_thread):
         self._n = int(n_workers)
         self._factory = thread_factory
-        self._queue: queue.Queue = queue.Queue()
+        # (order, arrival, fn): lowest order first, FIFO within one order.
+        self._queue: queue.PriorityQueue = queue.PriorityQueue()
+        self._arrival = itertools.count()
         self._threads: list[threading.Thread] = []
         self._lock = threading.Lock()
         self._closed = False
 
-    def submit(self, fn) -> None:
+    def submit(self, fn, order: tuple = ()) -> None:
+        """Queue ``fn``; jobs with the lowest ``order`` run first."""
         if self._closed:
             return
-        self._queue.put(fn)
+        self._queue.put((tuple(order), next(self._arrival), fn))
         self._ensure_workers()
 
     def _ensure_workers(self) -> None:
@@ -106,11 +151,12 @@ class _BridgeWorkers:
     def _run(self) -> None:
         me = threading.current_thread()
         while True:
-            job = self._queue.get()
+            item = self._queue.get()
+            job = item[2]
             if job is None:
                 return
             if getattr(me, "should_exit", False):
-                self._queue.put(job)  # a replacement worker will pick it up
+                self._queue.put(item)  # a replacement worker will pick it up
                 return
             try:
                 job()
@@ -122,7 +168,8 @@ class _BridgeWorkers:
             self._closed = True
             n = len(self._threads)
         for _ in range(max(n, 1)):
-            self._queue.put(None)
+            # Sorts after every real job, so queued work still drains first.
+            self._queue.put(((float("inf"),), next(self._arrival), None))
 
     @property
     def threads(self) -> list[threading.Thread]:
@@ -251,41 +298,6 @@ def read_tile_block(img: ngff.NgffImage, level: int, t: int, c: int, z: int,
     return out
 
 
-_RANGE_SAMPLE_MAX_PIXELS = 4 * 1024 * 1024
-
-
-def _default_channel_ranges(img: ngff.NgffImage, dim_c: int) -> list[tuple[float, float]]:
-    """Per-channel (min, max) from the lowest pyramid level at t=0, z=middle.
-
-    Only used when the store has no ``omero`` block. Returns [] (caller keeps
-    the dtype range) when the lowest level is still bigger than 4 MP.
-    """
-    arr = img.levels[-1]
-    axes = img.axes
-    shape = tuple(int(s) for s in arr.shape)
-    if shape[axes.index("y")] * shape[axes.index("x")] > _RANGE_SAMPLE_MAX_PIXELS:
-        return []
-    idx: list = []
-    for i, ax in enumerate(axes):
-        if ax in _SPATIAL or ax == "c":
-            idx.append(slice(None))
-        elif ax == "z":
-            idx.append(shape[i] // 2)
-        else:
-            idx.append(0)
-    data = np.asarray(arr[tuple(idx)])
-    if "c" in axes:
-        c_axis = [ax for ax in axes if ax in ("c", "y", "x")].index("c")
-        data = np.moveaxis(data, c_axis, 0)
-    else:
-        data = data[None]
-    out = []
-    for ci in range(dim_c):
-        plane = data[min(ci, data.shape[0] - 1)]
-        out.append((float(plane.min()), float(plane.max())))
-    return out
-
-
 def _block_key(img: ngff.NgffImage, level: int, t: int, c: int, z: int, tx: int, ty: int) -> tuple:
     """Identity of the zarr chunk block a tile request will read (for in-flight dedupe)."""
     arr = img.levels[level]
@@ -311,11 +323,16 @@ class ZarrBridgeMixin:
 
     def _init_bridge(self) -> None:
         self._bridge_image: ngff.NgffImage | None = None
+        self._bridge_bioimage = None    # BioImage behind the bridged source, for scene switches
         self._bridge_dtype = np.dtype("uint16")
         # Bumped on every attach/detach; part of every cache and in-flight key so
         # a worker still reading the previous image can never publish its tiles
         # into the new image's cache.
         self._bridge_gen = 0
+        # Latest step sequence seen per browser client, and a batch counter
+        # that orders the queue newest-first.
+        self._bridge_client_seq: dict[str, int] = {}
+        self._bridge_batch = itertools.count()
         self._bridge_cache = BridgeCache(int(getattr(self, "bridge_cache_bytes", DEFAULT_CACHE_BYTES)))
         self._bridge_workers = _BridgeWorkers()
         self._bridge_send_lock = threading.Lock()
@@ -341,20 +358,27 @@ class ZarrBridgeMixin:
         if out_dtype != img.dtype:
             logger.warning("dtype %s not GPU-uploadable; serving as float32", img.dtype)
 
+        # Everything that reads from ``img`` happens before the swap, so a
+        # source that fails here leaves the previous image fully in place.
+        dim_c = img.size("c")
+        channels = _channel_settings_from_omero({"omero": {"channels": img.omero_channels}}, dim_c, out_dtype)
+        if not img.omero_channels:
+            for ch, (abs_min, abs_max, lo, hi) in zip(channels, sample_channel_ranges(img)):
+                if abs_max > abs_min:
+                    span = abs_max - abs_min
+                    ch["data_min"], ch["data_max"] = abs_min, abs_max
+                    ch["min"], ch["max"] = (lo - abs_min) / span, (hi - abs_min) / span
+                    if ch["max"] <= ch["min"]:      # near-constant plane: show the full range
+                        ch["min"], ch["max"] = 0.0, 1.0
+        for ch, name in zip(channels, getattr(img, "channel_names", None) or []):
+            ch["name"] = name
+
         if getattr(self, "_precompute_event", None) is not None:
             self._precompute_event.set()
         self._precompute_future = None
         self._full_array = None
         self._bioimage = None
         self._swap_bridge_image(img, out_dtype)
-
-        dim_c = img.size("c")
-        channels = _channel_settings_from_omero({"omero": {"channels": img.omero_channels}}, dim_c, out_dtype)
-        if not img.omero_channels:
-            for ch, (lo, hi) in zip(channels, _default_channel_ranges(img, dim_c)):
-                if hi > lo:
-                    ch["data_min"], ch["data_max"] = lo, hi
-                    ch["min"], ch["max"] = 0.0, 1.0
 
         with self.hold_trait_notifications():
             self.dim_t = img.size("t")
@@ -369,6 +393,10 @@ class ZarrBridgeMixin:
             self._render_ready = False
         self._zarr_source = {
             "mode": "bridge",
+            # Distinguishes two images of the same shape and dtype: without it
+            # the dict would be equal, no change would fire, and the browser
+            # would keep serving the previous image from its tile cache.
+            "gen": self._bridge_gen,
             "levels": [{"shape": [int(s) for s in a.shape], "chunks": [int(k) for k in a.chunks]}
                        for a in img.levels],
             "labels": list(img.axes),
@@ -386,6 +414,8 @@ class ZarrBridgeMixin:
         with self._bridge_inflight_lock:
             self._bridge_gen += 1
             self._bridge_image = img
+            self._bridge_bioimage = None    # set again by the bioio path after attaching
+            self._bridge_client_seq.clear()
             self._bridge_dtype = dtype
             self._bridge_cache.clear()
             stale = list(self._bridge_inflight.values())
@@ -402,33 +432,99 @@ class ZarrBridgeMixin:
     # ---- message handling ------------------------------------------------
 
     def _on_bridge_msg(self, widget, content, buffers) -> None:
-        if not isinstance(content, dict) or content.get("kind") != "chunk":
+        if not isinstance(content, dict):
             return
-        if self._bridge_image is None:
-            with self._bridge_send_lock:
-                self.send({"kind": "chunk", "requestId": content.get("requestId"),
-                           "ok": False, "error": "no bridged image attached"})
+        kind = content.get("kind")
+        if kind == "chunk":
+            tiles, client, seq, priority, deflate = [content], None, 0, 0, False
+        elif kind == "chunks":
+            tiles = [t for t in content.get("tiles") or [] if isinstance(t, dict)]
+            client = str(content.get("client", ""))
+            seq = int(content.get("seq", 0))
+            priority = int(content.get("priority", 0))
+            deflate = bool(content.get("deflate"))
+        else:
             return
-        self._bridge_workers.submit(functools.partial(self._serve_chunk, content))
+        with self._bridge_inflight_lock:
+            img, gen, dtype = self._bridge_image, self._bridge_gen, self._bridge_dtype
+            if content.get("gen") is not None and int(content["gen"]) != gen:
+                img = None      # sent by the sources of an image we already replaced
+            if client is not None and seq > self._bridge_client_seq.get(client, 0):
+                self._bridge_client_seq[client] = seq
+        order = (priority, -next(self._bridge_batch))
+        for req in tiles:
+            rid = req.get("requestId")
+            if img is None:
+                self._send_chunk_error(rid, "no bridged image attached, or image replaced")
+                continue
+            # Tiles already in the cache in the wanted form cost nothing:
+            # answer them right here instead of queueing.
+            try:
+                hit = self._bridge_cache.get((gen,) + self._tile_key(req))
+            except (KeyError, TypeError, ValueError):
+                hit = None
+            if hit is not None and (len(hit) == 4) == deflate:
+                self._send_chunk(rid, gen, self._tile_key(req), hit, dtype, deflate)
+                continue
+            self._bridge_workers.submit(
+                functools.partial(self._serve_chunk, req, client, seq, deflate, gen), order=order)
 
-    def _serve_chunk(self, req: dict) -> None:
+    @staticmethod
+    def _tile_key(req: dict) -> tuple:
+        return (int(req.get("level", 0)), int(req.get("t", 0)), int(req.get("c", 0)),
+                int(req.get("z", 0)), int(req["ty"]), int(req["tx"]))
+
+    def _send_chunk(self, rid, gen: int, key: tuple, tile: TileValue, dtype: np.dtype,
+                    deflate: bool) -> None:
+        """Reply with ``tile``, compressed when the batch asked for it.
+
+        The compressed form replaces the raw one in the cache, so the work is
+        done once per tile.
+        """
+        w, h, data = tile[:3]
+        enc = tile[3] if len(tile) == 4 else None
+        if deflate and enc is None:
+            payload = encode_tile(data, dtype.itemsize)
+            tile = (w, h, payload, "zs") if payload is not None else (w, h, data, "raw")
+            data, enc = tile[2], tile[3]
+            with self._bridge_inflight_lock:
+                if self._bridge_gen == gen:
+                    self._bridge_cache.put_many([((gen,) + key, tile)])
+        elif not deflate and enc == "zs":
+            data, enc = decode_tile(data, dtype.itemsize), None
+        reply = {"kind": "chunk", "requestId": rid, "ok": True, "w": w, "h": h, "dtype": dtype.name}
+        if enc == "zs":
+            reply["enc"] = "zs"
+        with self._bridge_send_lock:
+            self.send(reply, buffers=[data])
+
+    def _send_chunk_error(self, rid, error: str) -> None:
+        with self._bridge_send_lock:
+            self.send({"kind": "chunk", "requestId": rid, "ok": False, "error": error})
+
+    def _serve_chunk(self, req: dict, client: str | None = None, seq: int = 0,
+                     deflate: bool = False, expect_gen: int | None = None) -> None:
         rid = req.get("requestId")
         try:
             with self._bridge_inflight_lock:
                 img, gen, dtype = self._bridge_image, self._bridge_gen, self._bridge_dtype
+                stale = client is not None and seq < self._bridge_client_seq.get(client, 0)
             if img is None:
                 raise RuntimeError("no bridged image attached")
-            key = (int(req.get("level", 0)), int(req.get("t", 0)), int(req.get("c", 0)),
-                   int(req.get("z", 0)), int(req["ty"]), int(req["tx"]))
-            w, h, data = self._bridge_tile(img, gen, key, int(req.get("tileSize", 512)), dtype)
-            reply = {"kind": "chunk", "requestId": rid, "ok": True, "w": w, "h": h,
-                     "dtype": dtype.name}
-            with self._bridge_send_lock:
-                self.send(reply, buffers=[data])
+            if expect_gen is not None and expect_gen != gen:
+                # Queued for the image that was current when it arrived; the
+                # asker must not get the new image's pixels under its old key.
+                raise RuntimeError("image replaced")
+            key = self._tile_key(req)
+            if stale and self._bridge_cache.get((gen,) + key) is None:
+                with self._bridge_send_lock:
+                    self.send({"kind": "chunk", "requestId": rid, "ok": False, "stale": True})
+                return
+            tile = self._bridge_tile(img, gen, key, int(req.get("tileSize", 512)), dtype)
+            self._send_chunk(rid, gen, key, tile, dtype, deflate)
         except Exception as e:
             logger.debug("chunk request %r failed: %s", req, e)
-            with self._bridge_send_lock:
-                self.send({"kind": "chunk", "requestId": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+            self._send_chunk_error(rid, f"{type(e).__name__}: {e}")
 
     def _bridge_tile(self, img: ngff.NgffImage, gen: int, key: tuple, tile_size: int,
                      dtype: np.dtype) -> TileValue:
